@@ -30,11 +30,11 @@ Use **Gemini Live** (`gemini-4-live` / `gemini-3.8-live`) paired with **Gemini D
 ## Demo
 
 <p align="center">
-  <a href="https://lnkd.in/p/dU5sWNt5"><img alt="Watch Nodsky play 2048 on LinkedIn" src="https://img.shields.io/badge/Watch_Demo-Nodsky_plays_2048-0A66C2?style=for-the-badge&logo=linkedin&logoColor=white" /></a>
+  <a href="https://lnkd.in/p/dU5sWNt5"><img src="docs/nodsky-2048-demo.png" width="680" alt="Nodsky playing 2048 live on macOS — click to watch the demo on LinkedIn"></a>
 </p>
 
 <p align="center">
-  Nodsky playing 2048 live on macOS — <a href="https://lnkd.in/p/dU5sWNt5"><strong>watch on LinkedIn →</strong></a>
+  <sub>Nodsky playing 2048 live on macOS — <a href="https://lnkd.in/p/dU5sWNt5"><strong>watch on LinkedIn →</strong></a></sub>
 </p>
 
 ---
