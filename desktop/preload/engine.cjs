@@ -75,6 +75,26 @@ const localRuntime = remote
     };
 
 contextBridge.exposeInMainWorld('nodDesktop', {
+  onSkyOpen(listener) {
+    const open = () => listener();
+    ipcRenderer.on('nod:sky-open', open);
+    return () => ipcRenderer.removeListener('nod:sky-open', open);
+  },
+  onSkyError(listener) {
+    const handle = (_event, message) => listener(String(message ?? ''));
+    ipcRenderer.on('nod:sky-error', handle);
+    return () => ipcRenderer.removeListener('nod:sky-error', handle);
+  },
+  onSkyStatus(listener) {
+    const handle = (_event, message) => listener(String(message ?? ''));
+    ipcRenderer.on('nod:sky-status', handle);
+    return () => ipcRenderer.removeListener('nod:sky-status', handle);
+  },
+  watchSky: (id) => invoke('nod:sky-watch', id),
+  resizeSky: (height, expanded) => invoke('nod:sky-resize', height, expanded),
+  runSkyLocal: (text) => invoke('nod:sky-local', text),
+  getSkyPrefs: () => invoke('nod:sky-prefs-get'),
+  setSkyPrefs: (patch) => invoke('nod:sky-prefs-set', patch),
   protocolVersion: 1,
   mode: remote ? 'remote' : 'local',
   ...(localRuntime

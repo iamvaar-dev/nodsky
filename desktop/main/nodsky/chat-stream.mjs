@@ -1,0 +1,184 @@
+const maxBytes = 1024 * 1024;
+
+function invalid() {
+  throw new Error('The model sent an invalid response.');
+}
+
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    invalid();
+  }
+}
+
+const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+async function* sseEvents(body, signal) {
+  if (!body?.getReader) invalid();
+  const reader = body.getReader();
+  const cancel = () => reader.cancel().catch(() => {});
+  signal?.addEventListener('abort', cancel, { once: true });
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let size = 0;
+  let partial = '';
+  let data = '';
+  let lastCR = false;
+  try {
+    while (true) {
+      signal?.throwIfAborted();
+      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) throw new Error('The model response was too large.');
+      let text = decoder.decode(value, { stream: true });
+      if (!text) continue;
+      if (lastCR && text[0] === '\n') text = text.slice(1);
+      lastCR = text.endsWith('\r');
+      let start = 0;
+      for (const sep of text.matchAll(/\r\n?|\n/g)) {
+        const line = partial + text.slice(start, sep.index);
+        partial = '';
+        start = sep.index + sep[0].length;
+        if (line.startsWith('data:') || line === 'data') {
+          data += `\n${line.slice(line[5] === ' ' ? 6 : 5)}`;
+        } else if (/^event:\s*error\s*$/i.test(line)) {
+          throw new Error('The model stream failed.');
+        } else if (!line && data) {
+          signal?.throwIfAborted();
+          if (data.trim() === '[DONE]') return;
+          yield parseJson(data);
+          data = '';
+        }
+      }
+      partial += text.slice(start);
+    }
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    cancel();
+    reader.releaseLock();
+  }
+}
+
+function appendToolCall(call, part) {
+  if (
+    !isObject(part) ||
+    (part.index !== undefined && part.index !== 0) ||
+    (part.type != null && part.type !== 'function')
+  )
+    throw new Error('Unsupported tool request.');
+  if (part.id != null) {
+    if (typeof part.id !== 'string' || (call.id && call.id !== part.id))
+      throw new Error('Unsupported tool request.');
+    call.id = part.id;
+  }
+  const fn = part.function ?? {};
+  if (!isObject(fn)) invalid();
+  for (const key of ['name', 'arguments']) {
+    if (fn[key] == null) continue;
+    if (typeof fn[key] !== 'string') invalid();
+    call.function[key] += fn[key];
+  }
+  if (part.extra_content != null) call.extra_content = part.extra_content;
+}
+
+export async function readChatStreamMessage(response, signal, onText, label = 'the model') {
+  const type = response.headers?.get?.('content-type') ?? '';
+  if (!/^\s*text\/event-stream\s*(?:;|$)/i.test(type)) {
+    signal?.throwIfAborted();
+    let result;
+    try {
+      result = await response.json();
+    } catch {
+      signal?.throwIfAborted();
+      throw new Error(`Invalid response from ${label}.`);
+    }
+    signal?.throwIfAborted();
+    const choice = result?.choices?.[0];
+    const message = choice?.message;
+    if (!message?.tool_calls?.length) return message;
+    if (
+      !Array.isArray(result.choices) ||
+      result.choices.length !== 1 ||
+      result.error != null ||
+      result.type === 'error' ||
+      choice.error != null ||
+      (choice.index !== undefined && choice.index !== 0) ||
+      (choice.finish_reason !== undefined && choice.finish_reason !== 'tool_calls') ||
+      message.error != null ||
+      message.refusal ||
+      (message.role != null && message.role !== 'assistant') ||
+      message.function_call != null ||
+      !Array.isArray(message.tool_calls)
+    )
+      invalid();
+    return message;
+  }
+
+  const message = { role: 'assistant', content: null };
+  let call;
+  let generation;
+  for await (const chunk of sseEvents(response.body, signal)) {
+    signal?.throwIfAborted();
+    if (chunk?.error != null || chunk?.type === 'error')
+      throw new Error('The model stream failed.');
+    if (!Array.isArray(chunk?.choices)) invalid();
+    if (!chunk.choices.length) continue;
+    if (chunk.id != null) {
+      generation ??= chunk.id;
+      if (typeof chunk.id !== 'string' || generation !== chunk.id) invalid();
+    }
+    const [choice] = chunk.choices;
+    if (
+      chunk.choices.length !== 1 ||
+      !isObject(choice) ||
+      choice.error != null ||
+      (choice.index !== undefined && choice.index !== 0)
+    )
+      invalid();
+    const delta = choice.delta ?? {};
+    if (
+      !isObject(delta) ||
+      choice.message != null ||
+      delta.error != null ||
+      delta.function_call != null ||
+      delta.refusal ||
+      (delta.role != null && delta.role !== 'assistant')
+    )
+      invalid();
+    for (const key of ['content', 'reasoning', 'reasoning_content']) {
+      if (delta[key] == null) continue;
+      if (typeof delta[key] !== 'string') invalid();
+      message[key] = (message[key] ?? '') + delta[key];
+    }
+    if (delta.reasoning_details != null) {
+      if (!Array.isArray(delta.reasoning_details)) invalid();
+      message.reasoning_details ??= [];
+      for (const detail of delta.reasoning_details) message.reasoning_details.push(detail);
+    }
+    if (delta.tool_calls != null) {
+      if (!Array.isArray(delta.tool_calls) || delta.tool_calls.length > 1)
+        throw new Error('Unsupported tool request.');
+      if (delta.tool_calls.length) {
+        call ??= { id: '', type: 'function', function: { name: '', arguments: '' } };
+        appendToolCall(call, delta.tool_calls[0]);
+      }
+    }
+    if (delta.content) onText?.(message.content);
+    signal?.throwIfAborted();
+    if (choice.finish_reason == null) continue;
+    if (call) {
+      if (
+        choice.finish_reason !== 'tool_calls' ||
+        !call.id.trim() ||
+        !call.function.name.trim() ||
+        !isObject(parseJson(call.function.arguments))
+      )
+        throw new Error('Unsupported tool request.');
+      message.tool_calls = [call];
+    } else if (choice.finish_reason !== 'stop') invalid();
+    return message;
+  }
+  throw new Error('The model response ended early.');
+}

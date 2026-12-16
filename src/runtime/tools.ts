@@ -802,11 +802,24 @@ export const toolDefinitions = {
     Type.Object({
       action: literals([
         'apps',
+        'displays',
         'open',
         'snapshot',
         'find',
         'screenshot',
+        'click_at',
+        'hover_at',
+        'drag_at',
+        'scroll_at',
+        'window',
+        'copy_region',
+        'annotate',
         'press',
+        'hover',
+        'double_click',
+        'right_click',
+        'drag',
+        'scroll',
         'set_value',
         'type',
         'select',
@@ -815,6 +828,28 @@ export const toolDefinitions = {
         'keep_out',
       ]),
       bundle: Type.Optional(Type.String()),
+      screen: Type.Optional(Type.Integer({ minimum: 0, maximum: 16 })),
+      frame: Type.Optional(Type.String({ pattern: '^f-[a-f0-9]{16}$' })),
+      x: Type.Optional(Type.Number()),
+      y: Type.Optional(Type.Number()),
+      toX: Type.Optional(Type.Number()),
+      toY: Type.Optional(Type.Number()),
+      w: Type.Optional(Type.Number()),
+      h: Type.Optional(Type.Number()),
+      width: Type.Optional(Type.Integer()),
+      height: Type.Optional(Type.Integer()),
+      button: Type.Optional(literals(['left', 'right', 'middle'])),
+      count: Type.Optional(Type.Integer({ minimum: 1, maximum: 2 })),
+      modifiers: Type.Optional(Type.Array(literals(['shift', 'meta', 'cmd', 'ctrl', 'alt']))),
+      durationMs: Type.Optional(Type.Integer({ minimum: 80, maximum: 2000 })),
+      operation: Type.Optional(
+        literals(['focus', 'move', 'resize', 'minimize', 'maximize', 'restore']),
+      ),
+      kind: Type.Optional(literals(['label', 'box', 'line'])),
+      to: Type.Optional(Type.String()),
+      direction: Type.Optional(Type.String()),
+      amount: Type.Optional(Type.Integer()),
+      url: Type.Optional(Type.String({ maxLength: 4096 })),
       pid: Type.Optional(Type.Integer()),
       window: Type.Optional(Type.String()),
       ref: Type.Optional(Type.String()),
@@ -1904,7 +1939,7 @@ export function nodTools(
           }),
         ]
       : []),
-    ...(context.computerUse && !turn.execution.parentRunId
+    ...(context.nodsky && context.computerUse && !turn.execution.parentRunId
       ? [
           bind(toolDefinitions.computer, async ({ action, ...args }) => {
             const result = await context.integration(
@@ -1916,18 +1951,26 @@ export function nodTools(
             if (
               result &&
               typeof result === 'object' &&
-              typeof (result as { image?: unknown }).image === 'string'
-            )
-              return {
-                content: [
-                  {
-                    type: 'image',
-                    data: (result as { image: string }).image,
-                    mimeType: 'image/png',
-                  },
-                ],
-                details: {},
-              };
+              (typeof (result as { image?: unknown }).image === 'string' ||
+                (result as { unchanged?: unknown }).unchanged === true)
+            ) {
+              const record = result as Record<string, unknown>;
+              const meta = Object.fromEntries(
+                Object.entries(record).filter(([key]) => key !== 'image' && key !== 'mimeType'),
+              );
+              const content: Array<
+                { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }
+              > = [];
+              if (typeof record.image === 'string')
+                content.push({
+                  type: 'image',
+                  data: record.image,
+                  mimeType: typeof record.mimeType === 'string' ? record.mimeType : 'image/png',
+                });
+              if (Object.keys(meta).length)
+                content.push({ type: 'text', text: JSON.stringify(meta) });
+              return { content, details: {} };
+            }
             return confirm(result);
           }),
         ]

@@ -10,6 +10,7 @@ import {
 } from 'node:crypto';
 import {
   appendFile,
+  chmod,
   mkdir,
   mkdtemp,
   open,
@@ -69,6 +70,1392 @@ import {
   startupFailureMessage,
   StartupFeedbackError,
 } from '../../src/shared/startup-feedback-facts.mjs';
+
+test('Nodsky stops only its active run on pointer takeover and releases its shortcuts', async () => {
+  const { nodskyControls } = await import('../main/nodsky.mjs');
+  const handlers = new Map();
+  const stopped = [];
+  let x = 0;
+  const controller = nodskyControls({
+    shortcuts: {
+      register(key, handler) {
+        handlers.set(key, handler);
+        return true;
+      },
+      unregister(key) {
+        handlers.delete(key);
+      },
+    },
+    point: () => ({ x, y: 0 }),
+    stop: (id) => stopped.push(id),
+    show: () => {},
+  });
+  try {
+    controller.enable();
+    controller.watch('first');
+    const release = controller.beforeInput('press');
+    x = 90;
+    release();
+    controller.beforeInput('key');
+    assert.deepEqual(stopped, []);
+    x = 140;
+    assert.throws(() => controller.beforeInput('key'), /pointer/);
+    assert.throws(() => controller.beforeInput('type'), /stopped/);
+    controller.watch('second');
+    handlers.get('CommandOrControl+Alt+X')();
+    assert.deepEqual(stopped, ['first', 'second']);
+  } finally {
+    controller.dispose();
+  }
+  assert.equal(handlers.size, 0);
+});
+
+test('Nodsky enforces drag corridor takeover, drift mode, typing abort, escape passthrough and run fencing', async () => {
+  const { nodskyControls } = await import('../main/nodsky.mjs');
+  const handlers = new Map();
+  const events = [];
+  let cursor = { x: 100, y: 100 };
+  let typing = false;
+  let mode = 'sensitive';
+  const controller = nodskyControls({
+    shortcuts: {
+      register(key, handler) {
+        handlers.set(key, handler);
+        return true;
+      },
+      unregister(key) {
+        handlers.delete(key);
+      },
+    },
+    point: () => cursor,
+    typing: () => typing,
+    pointerMode: () => mode,
+    stop: (id, reason) => events.push([id, reason]),
+    onError: (msg) => events.push(['error', msg]),
+    show: () => {},
+    escapeHide: () => events.push(['hide']),
+  });
+  try {
+    controller.enable();
+    controller.watch('run-1');
+    assert.throws(() => controller.beforeInput('click_at', { runId: 'stale' }), /superseded/);
+    const release = controller.beforeInput('drag_at', {
+      runId: 'run-1',
+      start: { x: 100, y: 100 },
+      end: { x: 400, y: 100 },
+    });
+    cursor = { x: 250, y: 105 };
+    controller.beforeInput('snapshot');
+    cursor = { x: 250, y: 220 };
+    assert.throws(() => controller.beforeInput('key'), /pointer/);
+    release();
+    assert.deepEqual(events.at(-1), ['run-1', 'pointer']);
+
+    controller.watch('run-2');
+    let escapeInside = false;
+    await controller.withEscapePassthrough(async () => {
+      escapeInside = handlers.has('Escape');
+    });
+    assert.equal(escapeInside, false);
+    assert.equal(handlers.has('Escape'), true);
+
+    typing = true;
+    assert.throws(() => controller.beforeInput('key'), /pointer/);
+    assert.deepEqual(events.at(-1), ['run-2', 'typing']);
+    typing = false;
+
+    mode = 'controller';
+    cursor = { x: 0, y: 0 };
+    controller.watch('run-3');
+    cursor = { x: 10, y: 0 };
+    controller.beforeInput('snapshot');
+    controller.abortOnDisplayChange();
+    assert.deepEqual(events.at(-1), ['run-3', 'display_changed']);
+  } finally {
+    controller.dispose();
+  }
+  assert.equal(handlers.size, 0);
+});
+
+test('Nodsky capture, patch guard, local commands, control map, codex client and vision adapters work cleanly', async () => {
+  const { pngSize, imageHash, cropLiveView, normalizedToScreenPoint, createFrameCache } =
+    await import('../main/nodsky/capture.mjs');
+  const { patchMatches, createActionVerifier, actionSignature } =
+    await import('../main/nodsky/patch-guard.mjs');
+  const { cleanName, controlMap, controlHints, pointTarget, findLabel } =
+    await import('../main/nodsky/control-map.mjs');
+  const { LocalCommands, isDirectLocalCommand, isBlockedLocalBundle, isSystemShortcutLocal } =
+    await import('../main/nodsky/local-commands.mjs');
+  const { matchOcrLabel } = await import('../main/nodsky/pointing.mjs');
+  const { Visibility } = await import('../main/nodsky/visibility.mjs');
+  const { BarBounds } = await import('../main/nodsky/bar-bounds.mjs');
+  const { NodskyCodexSession } = await import('../main/nodsky/codex-client.mjs');
+  const { normalizeGatewayBaseUrl, validLocalModelId } =
+    await import('../main/nodsky/providers.mjs');
+  const { NodskyVisionClient, parsePointMarker } = await import('../main/nodsky/local-vision.mjs');
+
+  const png = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
+  png.write('IHDR', 12, 'ascii');
+  png.writeUInt32BE(1440, 16);
+  png.writeUInt32BE(900, 20);
+  assert.deepEqual(pngSize(png), { width: 1440, height: 900 });
+  assert.equal(imageHash('data:image/png;base64,AAAA')?.length, 64);
+  const display = { x: -1440, y: 60, width: 1440, height: 900 };
+  const retina = {
+    getSize: () => ({ width: 2880, height: 1800 }),
+    crop(rect) {
+      assert.deepEqual(rect, { x: 720, y: 360, width: 1440, height: 1080 });
+      return { resize: () => ({ toJPEG: () => Buffer.from('frame') }) };
+    },
+  };
+  const detail = cropLiveView(retina, display, { x: 250, y: 200, w: 500, h: 600 });
+  assert.deepEqual(detail.bounds, { x: -1080, y: 240, width: 720, height: 540 });
+  assert.deepEqual(normalizedToScreenPoint(detail.bounds, 500, 500), { x: -720, y: 510 });
+  assert.deepEqual(
+    normalizedToScreenPoint({ x: 100.3, y: 50.7, width: 200.4, height: 100.2 }, 500, 500),
+    { x: 201, y: 101 },
+  );
+  const clampedCrop = cropLiveView(
+    {
+      getSize: () => ({ width: 1000, height: 800 }),
+      crop(rect) {
+        assert.ok(rect.x + rect.width <= 1000);
+        assert.ok(rect.y + rect.height <= 800);
+        return { resize: () => ({ toJPEG: () => Buffer.from('edge') }) };
+      },
+    },
+    { x: 0, y: 0, width: 1000, height: 800 },
+    { x: 300.1, y: 200.2, w: 699.9, h: 799.8 },
+  );
+  assert.ok(clampedCrop.bounds.width <= 1000);
+  assert.throws(() => cropLiveView(retina, display, { x: 900, y: 0, w: 200, h: 200 }), /INVALID/);
+  assert.deepEqual(normalizedToScreenPoint({ x: 100, y: 50, width: 1000, height: 500 }, 500, 500), {
+    x: 600,
+    y: 300,
+  });
+  const cache = createFrameCache({ ttlMs: 180 });
+  cache.put({ id: 'f1' }, 100);
+  assert.deepEqual(cache.take(200), { id: 'f1' });
+  assert.equal(cache.take(200), null);
+
+  const makeImage = (byte) => () => ({
+    isEmpty: () => false,
+    getSize: () => ({ width: 240, height: 108 }),
+    crop: () => ({
+      getSize: () => ({ width: 240, height: 108 }),
+      toBitmap: () => Buffer.alloc(240 * 108 * 4, byte),
+    }),
+  });
+  assert.equal(
+    patchMatches(makeImage(10), 'data:image/png;base64,AAAA', 'data:image/png;base64,AAAB', {
+      action: 'click',
+      x: 500,
+      y: 500,
+    }),
+    true,
+  );
+  const createDiffImage = (url) => ({
+    isEmpty: () => false,
+    getSize: () => ({ width: 240, height: 108 }),
+    crop: () => ({
+      getSize: () => ({ width: 240, height: 108 }),
+      toBitmap: () => Buffer.alloc(240 * 108 * 4, url.endsWith('AAAA') ? 0 : 255),
+    }),
+  });
+  assert.equal(
+    patchMatches(createDiffImage, 'data:image/png;base64,AAAA', 'data:image/png;base64,AAAB', {
+      action: 'click',
+      x: 500,
+      y: 500,
+    }),
+    false,
+  );
+
+  let sampleCount = 0;
+  const verifier = createActionVerifier({
+    readFrame: async () => {
+      sampleCount++;
+      return 'same';
+    },
+    resampleMs: 1,
+  });
+  const sig = actionSignature({ action: 'click', x: 500, y: 500 });
+  const outcome = await verifier.after('same', sig, { hasMore: true });
+  assert.equal(outcome.unverified, true);
+  assert.equal(sampleCount, 2);
+  assert.throws(() => verifier.checkRetry(sig), /no visible effect/);
+
+  assert.equal(cleanName('Save'), 'Save');
+  assert.equal(cleanName('sk-secretvalue1234567890'), '');
+  assert.equal(cleanName('user@example.test'), '');
+  const mapped = controlMap(
+    {
+      window: 'w1',
+      controls: [{ id: 'c1', role: 'button', name: 'Save', x: 100, y: 100, width: 80, height: 40 }],
+    },
+    { x: 0, y: 0, width: 1000, height: 1000 },
+  );
+  const subUnit = controlMap(
+    {
+      window: 'w1',
+      controls: [{ id: 'c2', role: 'button', name: 'Dot', x: 100, y: 100, width: 11, height: 11 }],
+    },
+    { x: 0, y: 0, width: 1000, height: 1000 },
+  );
+  assert.equal(subUnit[0]?.x, 105.5);
+  assert.equal(subUnit[0]?.y, 105.5);
+  const field = {
+    id: 'field',
+    role: 'textfield',
+    name: 'Search',
+    value: 'private-field-value',
+    x: 100,
+    y: 120,
+    width: 200,
+    height: 40,
+  };
+  const fields = controlHints(
+    controlMap(
+      {
+        window: 'w1',
+        controls: [field, { ...field, id: 'secure', role: 'securetextfield', name: 'Private' }],
+      },
+      { x: 0, y: 0, width: 1000, height: 1000 },
+    ),
+  );
+  const treeItems = controlMap(
+    {
+      window: 'local-only',
+      controls: [
+        ...Array.from({ length: 50 }, (_, i) => ({
+          ...field,
+          id: String(i),
+          role: 'button',
+          name: 'Tool ' + i,
+          path: [{ role: 'Toolbar', index: 0 }],
+        })),
+        {
+          ...field,
+          id: 'hidden-id',
+          name: 'Search',
+          value: 'private-value',
+          focused: true,
+          path: [
+            { role: 'WebArea', index: 1 },
+            { role: 'Group', index: 2 },
+          ],
+        },
+        {
+          ...field,
+          id: 'second',
+          name: 'Sort',
+          selected: true,
+          path: [
+            { role: 'WebArea', index: 1 },
+            { role: 'Group', index: 2 },
+          ],
+        },
+      ],
+    },
+    { x: 0, y: 0, width: 1000, height: 1000 },
+  );
+  const hints = controlHints(treeItems);
+  const tree = JSON.parse(hints.slice(hints.indexOf('[[')));
+  assert.deepEqual(tree[0], [
+    'WebArea',
+    [
+      [
+        'Group',
+        [
+          ['#1', field.role, 'Search', treeItems[50].x, treeItems[50].y, 'focused'],
+          ['#2', field.role, 'Sort', treeItems[51].x, treeItems[51].y, 'selected'],
+        ],
+      ],
+    ],
+  ]);
+  assert.equal(tree[1][1].length, 46);
+  assert.doesNotMatch(hints, /local-only|hidden-id|private-value/);
+  assert.match(fields, /Search/);
+  assert.doesNotMatch(fields, /private/i);
+  assert.equal(findLabel(mapped, pointTarget('point to the Save button')).name, 'Save');
+  assert.deepEqual(
+    matchOcrLabel(
+      [
+        {
+          text: 'Save',
+          confidence: 0.92,
+          flags: 2,
+          rect: { left: 100, right: 200, top: 50, bottom: 90 },
+        },
+      ],
+      'Save button',
+      1000,
+      1000,
+    ),
+    { x: 150, y: 70 },
+  );
+
+  let now = 0;
+  const local = new LocalCommands(() => now);
+  const firstScroll = local.match('scroll down a bit', 'en', 'darwin');
+  assert.deepEqual(firstScroll, { action: 'scroll', dy: 200 });
+  local.completed(firstScroll);
+  now = 5_000;
+  assert.deepEqual(local.match('a little more', 'en', 'darwin'), { action: 'scroll', dy: 200 });
+  assert.equal(local.match('Desplázate hacia abajo', 'auto', 'darwin').dy, 600);
+  assert.equal(local.match('label Hello', 'en', 'darwin').action, 'label');
+  assert.equal(local.match('open calculator', 'en', 'darwin').bundle, 'com.apple.calculator');
+  assert.equal(local.match('open vlc', 'en', 'darwin').bundle, 'org.videolan.vlc');
+  assert.equal(isDirectLocalCommand(local.match('open chrome', 'en', 'darwin')), true);
+  assert.equal(isDirectLocalCommand(local.match('click', 'en', 'darwin')), true);
+  assert.equal(isDirectLocalCommand(local.match('press cmd+t', 'en', 'darwin')), true);
+  assert.equal(isDirectLocalCommand(local.match('type hi', 'en', 'darwin')), true);
+  assert.equal(isBlockedLocalBundle('com.apple.Terminal', []), true);
+  assert.equal(isBlockedLocalBundle('com.apple.systempreferences', []), false);
+  assert.equal(isBlockedLocalBundle('com.apple.settings', []), false);
+  assert.equal(isBlockedLocalBundle('com.apple.keychainaccess', []), true);
+  assert.equal(isBlockedLocalBundle('com.google.Chrome', ['com.google.Chrome']), true);
+  assert.equal(isBlockedLocalBundle('com.google.Chrome', []), false);
+  assert.equal(isSystemShortcutLocal('cmd+space', 'darwin'), true);
+  assert.equal(isSystemShortcutLocal('cmd+t', 'darwin'), false);
+
+  let focused = false;
+  let visible = true;
+  const win = {
+    isDestroyed: () => false,
+    isVisible: () => visible,
+    isFocused: () => focused,
+    getBounds: () => ({ x: 10, y: 10, width: 200, height: 100 }),
+    hide: () => (visible = false),
+    showInactive: () => (visible = true),
+  };
+  const vis = new Visibility(win);
+  assert.equal(vis.park({ x: 500, y: 500 }), false);
+  assert.equal(vis.park({ x: 20, y: 20 }), true);
+  assert.equal(visible, false);
+  vis.restore();
+  assert.equal(visible, true);
+  focused = true;
+  assert.equal(vis.park({ x: 20, y: 20 }), false);
+  assert.equal(vis.park({ x: 20, y: 20 }, { force: true }), true);
+  assert.equal(visible, false);
+  vis.restore();
+  assert.equal(visible, true);
+
+  const bounds = new BarBounds();
+  const compact = bounds.place({ x: 0, y: 0, width: 1440, height: 900 }, null, 62, false);
+  assert.equal(compact.height, 62);
+  const expanded = bounds.place({ x: 0, y: 0, width: 1440, height: 900 }, compact, 420, true);
+  assert.equal(expanded.width, 530);
+  assert.equal(
+    bounds.place({ x: 0, y: 0, width: 1440, height: 900 }, expanded, 62, false).width,
+    420,
+  );
+
+  const sent = [];
+  const metrics = [];
+  class FakeTransport {
+    constructor() {
+      this.onEvent = () => {};
+    }
+    send(msg) {
+      sent.push(msg);
+    }
+    async checkAccount() {
+      return true;
+    }
+    async request(method) {
+      if (method === 'model/list')
+        return {
+          data: [{ id: 'gpt-test', inputModalities: ['text', 'image'], serviceTiers: ['fast'] }],
+        };
+      if (method === 'thread/start') return { thread: { id: 'th-1' } };
+      if (method === 'turn/start') return { turn: { id: 'turn-1' } };
+      return {};
+    }
+    close() {}
+  }
+  const donePromise = new Promise((resolve) => {
+    const session = new NodskyCodexSession(
+      {
+        speed: 'fast',
+        instructions: 'Act briefly.',
+        tool: {
+          name: 'desktop',
+          description: 'Desktop',
+          parameters: { type: 'object', properties: {} },
+        },
+        frame: async () => 'data:image/jpeg;base64,AAAA',
+        act: async (steps) => `ran:${steps.length}`,
+        done: resolve,
+        onMetrics: (entry) => metrics.push(entry),
+      },
+      FakeTransport,
+    );
+    void session.ask('click').then(async () => {
+      await session.receive({
+        id: 10,
+        method: 'item/tool/call',
+        params: {
+          threadId: 'th-1',
+          turnId: 'turn-1',
+          tool: 'desktop',
+          arguments: { steps: Array.from({ length: 9 }, () => ({ action: 'wait' })) },
+        },
+      });
+      assert.equal(sent.at(-1).result.success, false);
+      assert.match(sent.at(-1).result.contentItems[0].text, /at most 8/);
+      await session.receive({
+        id: 11,
+        method: 'item/tool/call',
+        params: {
+          threadId: 'th-1',
+          turnId: 'turn-1',
+          tool: 'desktop',
+          arguments: { steps: [{ action: 'wait' }] },
+        },
+      });
+      assert.equal(sent.at(-1).result.success, true);
+      assert.match(sent.at(-1).result.contentItems[0].text, /unchanged/);
+      assert.equal(sent.at(-1).result.contentItems.length, 1);
+      await session.receive({
+        method: 'turn/completed',
+        params: { threadId: 'th-1', turn: { id: 'turn-1', status: 'completed' } },
+      });
+    });
+  });
+  await donePromise;
+  assert.equal(metrics[0].rounds, 2);
+
+  assert.equal(
+    normalizeGatewayBaseUrl('https://gateway.example.test/v1/'),
+    'https://gateway.example.test/v1',
+  );
+  assert.equal(normalizeGatewayBaseUrl('http://127.0.0.1:8080/v1'), 'http://127.0.0.1:8080/v1');
+  assert.throws(() => normalizeGatewayBaseUrl('http://remote.example.test/v1'), /HTTPS/);
+  assert.throws(() => normalizeGatewayBaseUrl('https://user:pass@example.test/v1'), /credentials/);
+  assert.equal(validLocalModelId('qwen3-vl:2b-instruct'), true);
+  assert.deepEqual(parsePointMarker('[123, 456]', 'Save'), {
+    action: 'label',
+    text: 'Save',
+    x: 123,
+    y: 456,
+  });
+
+  let calls = 0;
+  const visionDone = await new Promise((resolve) => {
+    const client = new NodskyVisionClient({
+      provider: 'ollama',
+      model: 'qwen3-vl:2b-instruct',
+      instructions: 'Act briefly.',
+      tool: {
+        name: 'desktop',
+        description: 'Desktop',
+        parameters: { type: 'object', properties: { steps: { type: 'array' } } },
+      },
+      frame: async () => 'data:image/jpeg;base64,AAAA',
+      validateSteps: (steps) => {
+        if (steps[0].action === 'bad') throw new Error('Invalid action');
+        return steps;
+      },
+      act: async (steps) => `ok:${steps[0].action}`,
+      done: resolve,
+      request: async (url) => {
+        if (url.endsWith('/api/tags'))
+          return Response.json({ models: [{ name: 'qwen3-vl:2b-instruct' }] });
+        calls++;
+        if (calls === 1)
+          return Response.json({
+            message: { content: JSON.stringify({ answer: '', steps: [{ action: 'bad' }] }) },
+          });
+        if (calls === 2)
+          return Response.json({
+            message: { content: JSON.stringify({ answer: '', steps: [{ action: 'wait' }] }) },
+          });
+        return Response.json({
+          message: { content: JSON.stringify({ answer: 'Done', steps: [] }) },
+        });
+      },
+    });
+    void client.ask('do it');
+  });
+  assert.equal(visionDone, 'Done');
+  assert.equal(calls, 3);
+});
+
+test('Nodsky Quartz emits continuous canvas strokes, supports orbit gestures and releases on interruption', async () => {
+  const { createQuartzDriver } = await import('../main/nodsky/native-input.mjs');
+  const events = [];
+  const driver = createQuartzDriver(
+    {
+      struct: () => ({}),
+      load: () => ({
+        func: (name) => {
+          if (name === 'CGEventCreateMouseEvent')
+            return (_, type, point, button) => ({ type, point, button });
+          if (name.includes('CGEventSetFlags'))
+            return (event, flags) => {
+              event.flags = flags;
+            };
+          if (name.includes('CGEventPost')) return (_, event) => events.push(event);
+          return () => {};
+        },
+      }),
+    },
+    'darwin',
+  );
+  const from = { x: 10, y: 10 },
+    to = { x: 110, y: 10 };
+  const timing = { durationMs: 80, dropDelayMs: 0 };
+  await driver.drag(from, to, timing);
+  assert.deepEqual(
+    events.slice(0, 2).map((e) => e.type),
+    [5, 1],
+  );
+  assert.equal(events.at(-1).type, 2);
+  assert.deepEqual(events.at(-1).point, to);
+  assert.ok(events.filter((e) => e.type === 6).length >= 8);
+  events.length = 0;
+  const corner = { x: 50, y: 60 };
+  await driver.drag(from, to, {
+    ...timing,
+    button: 'middle',
+    modifiers: ['shift'],
+    points: [from, corner, to],
+  });
+  assert.ok(events.some((e) => e.type === 27 && e.point.x === 50 && e.point.y === 60));
+  assert.ok(events.slice(1).every((e) => e.button === 2 && e.flags === 1 << 17));
+  assert.equal(events.at(-1).type, 26);
+  events.length = 0;
+  await assert.rejects(
+    driver.drag(from, to, {
+      ...timing,
+      button: 'right',
+      check: (point) => {
+        if (point.x > 50) throw new Error('interrupted');
+      },
+    }),
+    /interrupted/,
+  );
+  assert.equal(events.at(-1).type, 4);
+  assert.deepEqual(events.at(-1).point, events.at(-2).point);
+  assert.ok(events.at(-1).point.x <= 50);
+  events.length = 0;
+  await driver.drag({ x: 10.4, y: 20.6 }, { x: 50.6, y: 60.4 }, timing);
+  assert.deepEqual(events[1].point, { x: 10, y: 21 });
+  assert.deepEqual(events.at(-1).point, { x: 51, y: 60 });
+  events.length = 0;
+  driver.click({ x: 12.6, y: 34.2 }, 'left', 1);
+  assert.deepEqual(events[0].point, { x: 13, y: 34 });
+  assert.deepEqual(events[1].point, { x: 13, y: 34 });
+});
+
+test('Nodsky overlay aligns marks to content bounds, protects content, centers targets and cancels stale shows', async () => {
+  const { createAnnotationOverlay } = await import('../main/nodsky/overlay.mjs');
+  const calls = [];
+  let createdOpts;
+  let releaseLoad;
+  class FakeOverlayWindow {
+    constructor(opts) {
+      createdOpts = opts;
+      this.destroyed = false;
+      this.webContents = {
+        setWindowOpenHandler() {},
+        on() {},
+        loadURL: () =>
+          new Promise((resolve) => {
+            releaseLoad = resolve;
+          }),
+        executeJavaScript: async (code) => {
+          calls.push(['exec', code]);
+        },
+      };
+    }
+    loadURL(...args) {
+      return this.webContents.loadURL(...args);
+    }
+    setIgnoreMouseEvents(flag) {
+      calls.push(['ignore', flag]);
+    }
+    setContentProtection(flag) {
+      calls.push(['protect', flag]);
+    }
+    setAlwaysOnTop(flag, level) {
+      calls.push(['top', flag, level]);
+    }
+    setVisibleOnAllWorkspaces() {}
+    setBounds(rect) {
+      calls.push(['bounds', rect]);
+    }
+    getContentBounds() {
+      return { x: 0, y: 38, width: 1470, height: 918 };
+    }
+    showInactive() {
+      calls.push(['show']);
+    }
+    hide() {
+      calls.push(['hide']);
+    }
+    isDestroyed() {
+      return this.destroyed;
+    }
+    destroy() {
+      this.destroyed = true;
+    }
+  }
+  const primary = { x: 0, y: 0, width: 1470, height: 956 };
+  const overlay = createAnnotationOverlay({
+    BrowserWindow: FakeOverlayWindow,
+    screen: {
+      getPrimaryDisplay: () => ({ bounds: primary }),
+      getDisplayMatching: () => ({ bounds: primary }),
+    },
+    clearAfterMs: 0,
+  });
+  const cancelledShow = overlay.highlightTarget({ x: 10, y: 10, text: 'Stale' }, primary);
+  releaseLoad();
+  overlay.clear();
+  await cancelledShow;
+  assert.equal(
+    calls.some((entry) => entry[0] === 'show'),
+    false,
+  );
+  assert.equal(createdOpts.enableLargerThanScreen, true);
+  assert.ok(calls.some((entry) => entry[0] === 'protect' && entry[1] === true));
+  assert.ok(
+    calls.some((entry) => entry[0] === 'top' && entry[1] === true && entry[2] === 'screen-saver'),
+  );
+  calls.length = 0;
+  const cropArea = { x: 120.5, y: 80.25, width: 200, height: 150 };
+  await overlay.highlightTarget({ x: 5, y: 8, text: 'Edge' }, cropArea);
+  const execIndex = calls.findIndex((entry) => entry[0] === 'exec');
+  const showIndex = calls.findIndex((entry) => entry[0] === 'show');
+  assert.ok(execIndex >= 0 && showIndex > execIndex);
+  const payload = JSON.parse(
+    String(calls[execIndex][1])
+      .replace(/^window\.nodskyMark\?\.\(/, '')
+      .replace(/\)$/, ''),
+  );
+  assert.equal(payload.action, 'target');
+  assert.equal(payload.x, 5);
+  assert.equal(payload.y, 8);
+  assert.deepEqual(payload.area, cropArea);
+  assert.deepEqual(payload.win, { x: 0, y: 38, width: 1470, height: 918 });
+  calls.length = 0;
+  await overlay.showNumbers([{ x: 40, y: 50 }], primary);
+  const numbersPayload = JSON.parse(
+    String(calls.find((entry) => entry[0] === 'exec')[1])
+      .replace(/^window\.nodskyMark\?\.\(/, '')
+      .replace(/\)$/, ''),
+  );
+  assert.equal(numbersPayload.action, 'numbers');
+  assert.deepEqual(numbersPayload.area, primary);
+  assert.deepEqual(numbersPayload.win, { x: 0, y: 38, width: 1470, height: 918 });
+  overlay.destroy();
+});
+
+test('Nodsky helper rejects overlay, occluded and stale-display coordinate clicks before input delivery', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'nodsky-helper-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const binary = join(root, 'fake-agent-desktop');
+  const home = join(root, 'home');
+  const callsFile = join(root, 'calls.jsonl');
+  await writeFile(
+    binary,
+    `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify(args) + '\\n');
+const reply = (data) => console.log(JSON.stringify({ ok: true, data }));
+if (args[0] === 'list-apps')
+  return reply({
+    apps: [
+      { pid: 42, name: 'TextEdit', bundle_id: 'com.apple.TextEdit' },
+      { pid: 77, name: 'Slack', bundle_id: 'com.tinyspeck.slackmacgap' },
+      { pid: 88, name: 'Terminal', bundle_id: 'com.apple.Terminal' },
+      { pid: 99, name: 'Nod', bundle_id: 'dev.nod.desktop' },
+    ],
+  });
+if (args[0] === 'list-displays')
+  return reply([{ id: '1', is_primary: true, bounds: { x: 0, y: 0, width: 1000, height: 800 }, scale: 2 }]);
+if (args[0] === 'list-windows')
+  return reply([{ id: 'w-1', pid: 42, app_name: 'TextEdit', title: 'Doc', visible: true, accessible: true, is_focused: true, bounds: { x: 0, y: 0, width: 1000, height: 800 } }]);
+if (args[0] === 'screenshot') {
+  const png = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
+  png.write('IHDR', 12, 'ascii');
+  png.writeUInt32BE(1440, 16);
+  png.writeUInt32BE(1152, 20);
+  fs.writeFileSync(args.at(-1), png);
+  return reply({});
+}
+return reply({});
+`,
+    { mode: 0o755 },
+  );
+  const clicked = [];
+  const annotated = [];
+  const helper = createComputerHelper({
+    binary,
+    home,
+    platform: 'darwin',
+    commandOutput: async (file, args) => {
+      if (file === '/bin/ps')
+        return '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n';
+      if (file === '/usr/libexec/PlistBuddy') {
+        return String(args?.[1] ?? '').includes('CFBundleIdentifier')
+          ? 'com.google.Chrome\n'
+          : 'Google Chrome\n';
+      }
+      return '';
+    },
+    presence: {
+      ownPid: 999,
+      show() {},
+      hide() {},
+      focusSelf() {},
+      idleSeconds: () => 5,
+      clipboard: { save: async () => '', write: async () => {}, restore: async () => {} },
+    },
+    overlayRects: () => [{ x: 10, y: 10, width: 100, height: 60 }],
+    overlay: { show: async (step) => annotated.push(step) },
+    axAccess: {
+      run: async (method) =>
+        method === 'focusedMeta' ? { pid: 42, secure: false } : { pid: 42, secure: false },
+    },
+    nativeInput: {
+      backend: 'fake-koffi',
+      move() {},
+      click: (point, button, count) => clicked.push({ point, button, count }),
+      drag: async () => {},
+      scroll() {},
+    },
+  });
+  const displays = await helper.request({ op: 'displays' });
+  assert.equal(displays.displays.length, 1);
+  const shot = await helper.request({ op: 'screenshot', screen: 0 });
+  assert.equal(shot.width, 1440);
+  assert.equal(shot.unchanged, false);
+  const dedup = await helper.request({ op: 'screenshot', screen: 0, priorHash: shot.hash });
+  assert.equal(dedup.unchanged, true);
+  assert.equal(dedup.image, undefined);
+
+  await assert.rejects(
+    helper.request({
+      op: 'click_at',
+      x: 50,
+      y: 30,
+      expectedDisplay: { id: '1', bounds: { x: 0, y: 0, width: 1000, height: 800 }, scale: 2 },
+      expectedWindow: { id: 'w-1', pid: 42, bounds: { x: 0, y: 0, width: 1000, height: 800 } },
+    }),
+    /overlay/,
+  );
+  await assert.rejects(
+    helper.request({
+      op: 'click_at',
+      x: 500,
+      y: 400,
+      expectedDisplay: { id: '1', bounds: { x: 0, y: 0, width: 1000, height: 800 }, scale: 1 },
+      expectedWindow: { id: 'w-1', pid: 42, bounds: { x: 0, y: 0, width: 1000, height: 800 } },
+    }),
+    /display layout or scale/,
+  );
+  await assert.rejects(
+    helper.request({
+      op: 'click_at',
+      x: 500,
+      y: 400,
+      expectedDisplay: { id: '1', bounds: { x: 0, y: 0, width: 1000, height: 800 }, scale: 2 },
+      expectedWindow: { id: 'w-other', pid: 42, bounds: { x: 0, y: 0, width: 1000, height: 800 } },
+    }),
+    /Another window/,
+  );
+  assert.equal(clicked.length, 0);
+
+  const ok = await helper.request({
+    op: 'click_at',
+    x: 500,
+    y: 400,
+    expectedDisplay: { id: '1', bounds: { x: 0, y: 0, width: 1000, height: 800 }, scale: 2 },
+    expectedWindow: { id: 'w-1', pid: 42, bounds: { x: 0, y: 0, width: 1000, height: 800 } },
+  });
+  assert.equal(ok.backend, 'fake-koffi');
+  assert.deepEqual(clicked, [{ point: { x: 500, y: 400 }, button: 'left', count: 1 }]);
+
+  await helper.request({ op: 'annotate', kind: 'label', x: 100, y: 200, text: 'Hi' });
+  assert.equal(annotated.length, 1);
+
+  const liveReviews = [];
+  let reviewAnswer = false;
+  let axHitState = { pid: 42, secure: false, label: 'Open profile' };
+  let focusedState = { pid: 42, secure: false };
+  const liveClicks = [];
+  const liveKeys = [];
+  let parked = false;
+  const liveDrags = [];
+  const liveScrolls = [];
+  const liveHelper = createComputerHelper({
+    binary,
+    home,
+    platform: 'darwin',
+    commandOutput: async (file, args) => {
+      if (file === '/bin/ps')
+        return '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n';
+      if (file === '/usr/libexec/PlistBuddy') {
+        return String(args?.[1] ?? '').includes('CFBundleIdentifier')
+          ? 'com.google.Chrome\n'
+          : 'Google Chrome\n';
+      }
+      return '';
+    },
+    presence: {
+      ownPid: 999,
+      show() {},
+      hide() {},
+      focusSelf() {},
+      idleSeconds: () => 5,
+      clipboard: { save: async () => '', write: async () => {}, restore: async () => {} },
+    },
+    overlayRects: () => (parked ? [] : [{ x: 10, y: 10, width: 100, height: 60 }]),
+    parkSky: (point) => {
+      if (point) return false;
+      parked = true;
+      return true;
+    },
+    restoreSky: () => {
+      parked = false;
+    },
+    overlay: { show: async (step) => annotated.push(step) },
+    reviewPanel: {
+      approve: async (proposal) => {
+        liveReviews.push(proposal);
+        return reviewAnswer;
+      },
+    },
+    liveCapture: async () => ({
+      image: Buffer.from('jpeg-bytes').toString('base64'),
+      bounds: { x: 0, y: 0, width: 1000, height: 800 },
+    }),
+    axAccess: {
+      run: async (method) => (method === 'focusedMeta' ? focusedState : axHitState),
+    },
+    nativeInput: {
+      backend: 'fake-koffi',
+      move() {},
+      click: (point, button, count) => liveClicks.push({ point, button, count }),
+      press: (combo) => liveKeys.push(combo),
+      drag: async (from, to, opts) =>
+        liveDrags.push({ from, to, durationMs: opts?.durationMs, points: opts?.points }),
+      scroll: (dy, dx) => liveScrolls.push({ dy, dx }),
+      type: async () => {},
+    },
+  });
+
+  const captured = await liveHelper.request({ op: 'live_capture' });
+  assert.equal(captured.bounds.width, 1000);
+  assert.deepEqual(
+    captured.openApps.map((item) => item.name),
+    ['TextEdit', 'Slack'],
+  );
+  await assert.rejects(
+    liveHelper.request({
+      op: 'live_step',
+      step: 'ipc-call-id',
+      liveStep: { action: 'click', x: 50, y: 50 },
+    }),
+    /Nodsky covers/,
+  );
+  axHitState = { pid: 42, secure: true, label: 'Password' };
+  await assert.rejects(
+    liveHelper.request({
+      op: 'live_step',
+      step: 'ipc-call-id',
+      liveStep: { action: 'click', x: 500, y: 500 },
+    }),
+    /password field/,
+  );
+  axHitState = { pid: 42, secure: false, label: 'Open profile' };
+  await liveHelper.request({
+    op: 'live_step',
+    step: 'ipc-call-id',
+    liveStep: { action: 'click', x: 500, y: 500 },
+  });
+  assert.equal(liveReviews.length, 0);
+  assert.deepEqual(liveClicks, [{ point: { x: 500, y: 400 }, button: 'left', count: 1 }]);
+  axHitState = { pid: 42, secure: false, label: 'Delete account' };
+  await assert.rejects(
+    liveHelper.request({
+      op: 'live_step',
+      step: 'ipc-call-id',
+      liveStep: { action: 'click', x: 500, y: 500 },
+    }),
+    /Cancelled/,
+  );
+  assert.equal(liveReviews.length, 1);
+  assert.match(String(liveReviews[0].frame), /^data:image\/jpeg;base64,/);
+  assert.deepEqual(liveReviews[0].displayBounds, { x: 0, y: 0, width: 1000, height: 800 });
+  axHitState = { pid: 42, secure: false, label: 'Canvas' };
+  const exactHelper = createComputerHelper({
+    binary,
+    home,
+    platform: 'darwin',
+    commandOutput: async (file, args) => {
+      if (file === '/bin/ps')
+        return '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n';
+      if (file === '/usr/libexec/PlistBuddy') {
+        return String(args?.[1] ?? '').includes('CFBundleIdentifier')
+          ? 'com.google.Chrome\n'
+          : 'Google Chrome\n';
+      }
+      return '';
+    },
+    presence: {
+      ownPid: 999,
+      show() {},
+      hide() {},
+      focusSelf() {},
+      idleSeconds: () => 5,
+      clipboard: { save: async () => '', write: async () => {}, restore: async () => {} },
+    },
+    axAccess: {
+      run: async (method) => {
+        if (method === 'snapshot')
+          return {
+            window: 'w-1',
+            pid: 42,
+            controls: [
+              { id: 'b-1', role: 'button', name: 'Save', x: 480, y: 380, width: 40, height: 40 },
+            ],
+          };
+        if (method === 'press') throw new Error('must not hijack exact click');
+        if (method === 'focusedMeta') return { pid: 42, secure: false };
+        return { pid: 42, secure: false, label: 'Save' };
+      },
+    },
+    nativeInput: {
+      backend: 'fake-koffi',
+      move() {},
+      click: (point, button, count) => liveClicks.push({ point, button, count }),
+      drag: async () => {},
+      scroll() {},
+    },
+  });
+  await exactHelper.request({
+    op: 'control_hints',
+    bounds: { x: 0, y: 0, width: 1000, height: 800 },
+  });
+  const clicksBeforeExact = liveClicks.length;
+  await exactHelper.request({
+    op: 'live_step',
+    displayBounds: { x: 0, y: 0, width: 1000, height: 800 },
+    liveStep: { action: 'click', x: 500, y: 500 },
+  });
+  assert.equal(liveClicks.length, clicksBeforeExact + 1);
+  assert.deepEqual(liveClicks.at(-1).point, { x: 500, y: 400 });
+  await liveHelper.request({
+    op: 'live_step',
+    step: 'ipc-call-id',
+    liveStep: { action: 'press', text: 'tab' },
+  });
+  assert.deepEqual(liveKeys, ['tab']);
+  await assert.rejects(
+    liveHelper.request({
+      op: 'live_step',
+      step: 'ipc-call-id',
+      liveStep: { action: 'press', text: 'cmd+q' },
+    }),
+    /Cancelled/,
+  );
+  assert.equal(liveReviews.length, 2);
+  reviewAnswer = true;
+  await liveHelper.request({
+    op: 'live_step',
+    step: 'ipc-call-id',
+    liveStep: { action: 'press', text: 'cmd+q' },
+  });
+  assert.deepEqual(liveKeys, ['tab', 'cmd+q']);
+  focusedState = { pid: 42, secure: true };
+  await assert.rejects(
+    liveHelper.request({
+      op: 'live_step',
+      step: 'ipc-call-id',
+      liveStep: { action: 'type', text: 'abc' },
+    }),
+    /password field/,
+  );
+  await assert.rejects(
+    liveHelper.request({
+      op: 'live_step',
+      step: 'ipc-call-id',
+      liveStep: {
+        action: 'open',
+        text: 'chrome',
+        bundle: 'com.google.Chrome',
+        name: 'Google Chrome',
+      },
+      keptOut: ['com.google.Chrome'],
+    }),
+    /kept out/,
+  );
+  focusedState = { pid: 42, secure: false };
+  const appsResult = await liveHelper.request({
+    op: 'live_step',
+    step: 'ipc-call-id',
+    liveStep: { action: 'apps' },
+  });
+  assert.match(appsResult.note, /Slack/);
+  assert.doesNotMatch(appsResult.note, /Terminal/);
+  await assert.rejects(
+    liveHelper.request({
+      op: 'live_step',
+      step: 'ipc-call-id',
+      liveStep: { action: 'open', text: 'Terminal' },
+    }),
+    /not a built-in alias or currently open app/,
+  );
+  await assert.rejects(
+    liveHelper.request({
+      op: 'live_step',
+      step: 'ipc-call-id',
+      liveStep: { action: 'window', operation: 'focus', app: 'Terminal' },
+    }),
+    /not currently open/,
+  );
+  await liveHelper.request({
+    op: 'live_step',
+    step: 'ipc-call-id',
+    liveStep: { action: 'drag', x: 200, y: 200, toX: 600, toY: 500, ms: 180 },
+  });
+  assert.deepEqual(liveDrags, [
+    { from: { x: 200, y: 160 }, to: { x: 600, y: 400 }, durationMs: 180, points: undefined },
+  ]);
+  await liveHelper.request({
+    op: 'live_step',
+    liveStep: { action: 'drag', x: 50, y: 50, toX: 200, toY: 200 },
+  });
+  assert.equal(parked, false);
+  assert.equal(liveDrags.length, 2);
+  axHitState = { pid: 42, secure: true, label: 'Password' };
+  await assert.rejects(
+    liveHelper.request({
+      op: 'live_step',
+      liveStep: { action: 'drag', x: 50, y: 50, toX: 200, toY: 200 },
+    }),
+    /password field/,
+  );
+  assert.equal(parked, false);
+  assert.equal(liveDrags.length, 2);
+  axHitState = { pid: 42, secure: false, label: 'Canvas' };
+  const strokeResult = await liveHelper.request({
+    op: 'live_step',
+    step: 'ipc-call-id',
+    liveStep: {
+      action: 'drag',
+      x: 200,
+      y: 200,
+      toX: 400,
+      toY: 300,
+      points: [
+        { x: 200, y: 200 },
+        { x: 300, y: 350 },
+        { x: 400, y: 300 },
+      ],
+    },
+  });
+  assert.match(strokeResult.note, /3 points/);
+  assert.deepEqual(liveDrags[2].points, [
+    { x: 200, y: 160 },
+    { x: 300, y: 280 },
+    { x: 400, y: 240 },
+  ]);
+  await liveHelper.request({
+    op: 'live_step',
+    step: 'ipc-call-id',
+    liveStep: { action: 'scroll', dy: 0, dx: -150 },
+  });
+  assert.deepEqual(liveScrolls, [{ dy: 0, dx: -150 }]);
+  focusedState = { pid: 999, own: true, secure: false };
+  const ownCapture = await liveHelper.request({ op: 'live_capture' });
+  assert.equal(ownCapture.frontmost?.app, 'Nodsky');
+  assert.equal(ownCapture.frontmost?.own, true);
+  assert.deepEqual(await liveHelper.request({ op: 'resolve_review', allow: true }), {
+    resolved: false,
+  });
+  const inputs = () => [liveClicks, liveKeys, liveDrags, liveScrolls].map((items) => items.length);
+  const beforeObserve = inputs();
+  await liveHelper.request({
+    op: 'live_step',
+    step: 'ipc-call-id',
+    liveStep: { action: 'observe' },
+  });
+  assert.deepEqual(inputs(), beforeObserve);
+  let snapCount = 0;
+  let permission = true;
+  let matchesLeft = 2;
+  const boundClicks = [];
+  const axRetryHelper = createComputerHelper({
+    nativeInput: {
+      move() {},
+      click(point) {
+        boundClicks.push(point);
+      },
+    },
+    hasAccessibility: () => permission,
+    binary,
+    home,
+    platform: 'darwin',
+    commandOutput: async (file, args) => {
+      if (file === '/bin/ps')
+        return '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n';
+      if (file === '/usr/libexec/PlistBuddy') {
+        return String(args?.[1] ?? '').includes('CFBundleIdentifier')
+          ? 'com.google.Chrome\n'
+          : 'Google Chrome\n';
+      }
+      return '';
+    },
+    presence: {
+      ownPid: 999,
+      show() {},
+      hide() {},
+      focusSelf() {},
+      idleSeconds: () => 5,
+      clipboard: { save: async () => '', write: async () => {}, restore: async () => {} },
+    },
+    axAccess: {
+      run: async (method) => {
+        if (method === 'matches') return matchesLeft-- > 0;
+        if (method !== 'snapshot') return null;
+        snapCount++;
+        return snapCount === 1
+          ? { window: 'w-1', controls: [], axActivated: true }
+          : {
+              window: 'w-1',
+              controls: [
+                { id: 'c-1', role: 'button', name: 'Open', x: 100, y: 100, width: 80, height: 30 },
+              ],
+            };
+      },
+    },
+  });
+  const retried = await axRetryHelper.request({
+    op: 'control_hints',
+    bounds: { x: 0, y: 0, width: 1000, height: 800 },
+  });
+  assert.equal(snapCount, 2);
+  assert.equal(retried.source, 'tree');
+  assert.equal(retried.count, 1);
+  const firstControl = retried.controls[0];
+  const boundClick = () =>
+    axRetryHelper.request({
+      op: 'live_step',
+      binding: firstControl.binding,
+      displayBounds: { x: 0, y: 0, width: 1000, height: 800 },
+      liveStep: { action: 'click', x: firstControl.x, y: firstControl.y },
+    });
+  await boundClick();
+  matchesLeft = 1;
+  await assert.rejects(boundClick(), /STALE_REF/);
+  assert.deepEqual(boundClicks, [{ x: 140, y: 115 }]);
+  const stale = await axRetryHelper.request({
+    op: 'control_hints',
+    expectedPid: 42,
+    bounds: { x: 0, y: 0, width: 1000, height: 800 },
+  });
+  assert.equal(stale.count, 0);
+  assert.doesNotMatch(stale.hints, /Open/);
+  permission = false;
+  const beforeDenied = snapCount;
+  const denied = await axRetryHelper.request({
+    op: 'control_hints',
+    bounds: { x: 0, y: 0, width: 1000, height: 800 },
+  });
+  assert.equal(denied.source, 'permission');
+  assert.equal(snapCount, beforeDenied);
+
+  const { AxAccess } = await import('../main/nodsky/ax-platform.mjs');
+  let axActive = 0;
+  let axMaxConcurrent = 0;
+  let axClosed = 0;
+  const ax = new AxAccess({
+    close: () => axClosed++,
+    focusedMeta: async () => {
+      axActive++;
+      axMaxConcurrent = Math.max(axMaxConcurrent, axActive);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      axActive--;
+      return { pid: 42 };
+    },
+    snapshot: async () => {
+      axActive++;
+      axMaxConcurrent = Math.max(axMaxConcurrent, axActive);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      axActive--;
+      return { window: 'w-1', controls: [] };
+    },
+  });
+  const [metaRes, snapRes] = await Promise.all([ax.run('focusedMeta'), ax.run('snapshot')]);
+  assert.equal(metaRes?.pid, 42);
+  assert.equal(snapRes?.window, 'w-1');
+  assert.equal(axMaxConcurrent, 1);
+  assert.equal(axClosed, 0);
+
+  const { movePointerWithEasing } = await import('../main/nodsky/native-input.mjs');
+  const moves = [];
+  await movePointerWithEasing(
+    { move: (point) => moves.push(point) },
+    { x: 100, y: 200 },
+    { x: 100, y: 200 },
+    { slow: true },
+  );
+  assert.equal(moves.length, 1);
+
+  const { Numbers, numberCommand, layoutNumbers } = await import('../main/nodsky/numbers.mjs');
+  assert.equal(numberCommand('show numbers'), 'show');
+  assert.equal(numberCommand('hide the numbers'), 'hide');
+  assert.equal(numberCommand('click 3'), 3);
+  assert.equal(numberCommand('click twenty-one'), 21);
+  assert.equal(numberCommand('click 99'), 0);
+  const sampleItems = [
+    {
+      name: 'Save',
+      role: 'button',
+      left: 100,
+      top: 100,
+      w: 80,
+      h: 40,
+      x: 140,
+      y: 120,
+      target: { window: 'w-1', control: { id: 'c-1' } },
+    },
+    {
+      name: 'Cancel',
+      role: 'button',
+      left: 250,
+      top: 100,
+      w: 80,
+      h: 40,
+      x: 290,
+      y: 120,
+      target: { window: 'w-1', control: { id: 'c-2' } },
+    },
+  ];
+  const laidOut = layoutNumbers(sampleItems, { width: 1000, height: 800 });
+  assert.equal(laidOut.points.length, 2);
+  let shownBadges = [];
+  let hiddenBadges = 0;
+  const clickedItems = [];
+  const numbers = new Numbers({
+    map: async () => sampleItems,
+    matches: async () => true,
+    size: () => ({ width: 1000, height: 800 }),
+    show: async (points) => {
+      shownBadges = points;
+    },
+    hide: () => {
+      hiddenBadges++;
+    },
+    click: async (item) => {
+      clickedItems.push(item.name);
+    },
+  });
+  assert.match(await numbers.run('show'), /Showing 2/);
+  assert.equal(shownBadges.length, 2);
+  assert.equal(await numbers.run(2), 'Clicked Cancel (#2).');
+  assert.deepEqual(clickedItems, ['Cancel']);
+  assert.equal(hiddenBadges, 1);
+
+  const { isWorkflow, compileWorkflow, bindWorkflow, runWorkflowCommand } =
+    await import('../main/nodsky/workflows.mjs');
+  assert.equal(isWorkflow('list workflows'), true);
+  assert.equal(isWorkflow('save workflow greet ["type {{msg}}"]'), true);
+  assert.equal(isWorkflow('open chrome'), false);
+  const compiled = compileWorkflow(['open chrome', 'wait', 'type {{query}}', 'wait for Save']);
+  assert.deepEqual(compiled.fields, ['query']);
+  assert.equal(bindWorkflow(compiled, undefined, 'hello')[2].text, 'hello');
+  assert.throws(() => bindWorkflow(compiled, undefined, undefined), /Expected inputs/);
+  const wfDir = await mkdtemp(join(tmpdir(), 'nodsky-wf-'));
+  t.after(() => rm(wfDir, { recursive: true, force: true }));
+  const wfRan = [];
+  assert.equal(
+    await runWorkflowCommand('list workflows', { directory: wfDir }),
+    'No saved workflows',
+  );
+  assert.equal(
+    await runWorkflowCommand('save workflow quick ["type {{msg}}","wait"]', { directory: wfDir }),
+    'Saved quick · msg',
+  );
+  assert.equal(await runWorkflowCommand('list workflows', { directory: wfDir }), 'quick');
+  await assert.rejects(
+    runWorkflowCommand('delete workflow quick', { directory: wfDir, voice: true }),
+    /Type changes/,
+  );
+  assert.equal(
+    await runWorkflowCommand('run workflow quick with hi', {
+      directory: wfDir,
+      map: async () => sampleItems,
+      matches: async () => true,
+      execute: async (step) => wfRan.push(step),
+    }),
+    'Workflow complete',
+  );
+  assert.equal(wfRan[0].text, 'hi');
+  assert.equal(
+    await runWorkflowCommand('delete workflow quick', { directory: wfDir }),
+    'Deleted quick',
+  );
+
+  const { pastePreservingClipboard } = await import('../main/nodsky/paste.mjs');
+  let clipData = [{ 'text/plain': 'original' }];
+  class FakeClipboardItem {
+    constructor(data) {
+      this.data = data;
+      this.types = Object.keys(data);
+    }
+    async getType(type) {
+      const value = this.data[type];
+      return {
+        size: typeof value === 'string' ? value.length : value.size,
+        text: async () => (typeof value === 'string' ? value : await value.text()),
+      };
+    }
+  }
+  const fakeClip = {
+    read: async () => clipData.map((entry) => new FakeClipboardItem(entry)),
+    write: async (items) => {
+      clipData = items.map((item) => ({ ...item.data }));
+    },
+    clear: () => {
+      clipData = [];
+    },
+  };
+  let pastedValue = '';
+  await pastePreservingClipboard('multiline\ntext', {
+    places: [fakeClip],
+    ClipboardItem: FakeClipboardItem,
+    send: async () => {
+      pastedValue = clipData[0]['text/plain'];
+    },
+  });
+  assert.equal(pastedValue, 'multiline\ntext');
+  assert.equal(await clipData[0]['text/plain'].text(), 'original');
+
+  await assert.rejects(
+    pastePreservingClipboard('secret', {
+      places: [fakeClip],
+      ClipboardItem: FakeClipboardItem,
+      beforeSend: async () => {
+        clipData = [{ 'text/plain': 'user-copied-during-wait' }];
+      },
+      send: async () => {
+        throw new Error('Should not send');
+      },
+    }),
+    /Clipboard changed/,
+  );
+  assert.equal(clipData[0]['text/plain'], 'user-copied-during-wait');
+});
 
 test('setup resources cannot read other origins or local files', () => {
   assert.equal(setupResource('nod-setup://app/index.html?firstSetup=true'), 'index.html');
@@ -901,6 +2288,50 @@ async function runningDesktop(
     }),
     createChatReadCursorStore,
     createComputerHelper: () => ({ request: async () => ({}), cancel: async () => {} }),
+    globalShortcut: {
+      register: () => true,
+      unregister() {},
+      isRegistered: () => false,
+    },
+    nativeImage: {
+      createFromDataURL: () => ({}),
+      createFromBuffer: () => ({}),
+    },
+    desktopCapturer: {
+      getSources: async () => [],
+    },
+    nodskyControls: () => ({
+      enable: () => false,
+      watch() {},
+      setPointerMode() {},
+      abortOnDisplayChange() {},
+      withEscapePassthrough: (work) => work(),
+      beforeInput: () => undefined,
+      dispose() {},
+    }),
+    createAxAccess: () => ({ run: async () => null, close() {} }),
+    normalizeSkyPointerMode: (value) => value || 'sensitive',
+    isNonMutatingLocal: () => false,
+    isDirectLocalCommand: () => false,
+    isBlockedLocalBundle: () => false,
+    isSystemShortcutLocal: () => false,
+    pointTarget: () => null,
+    execFile: (_file, _args, _opts, cb) => cb?.(null, ''),
+    LocalCommands: class {
+      match() {
+        return undefined;
+      }
+      completed() {}
+      reset() {}
+    },
+    loadNativeInput: () => null,
+    createAnnotationOverlay: () => ({ show: async () => {}, clear() {}, destroy() {} }),
+    resolvePointTarget: async () => null,
+    createReviewPanel: () => ({
+      approve: async () => false,
+      reviewing: () => false,
+      reviewCount: () => 0,
+    }),
     createComputerOverlay: () => ({}),
     createArtifactFiles: createFiles,
     saveArtifactDownload,
@@ -12039,6 +13470,57 @@ test('computer use checks the window again after waiting for the owner', async (
   assert.ok(!(await desktop.calls()).some((call) => call.startsWith('press ')));
 });
 
+test('computer use validates both drag refs before delivering a headed gesture', async (t) => {
+  const desktop = await fakeDesktop(
+    t,
+    {
+      'list-windows': mailWindow,
+      snapshot: {
+        ok: true,
+        data: {
+          complete: true,
+          tree: {
+            role: 'window',
+            children: [
+              { role: 'row', name: 'Source' },
+              { role: 'row', name: 'Other' },
+            ],
+          },
+        },
+      },
+      'snapshot --root @sfirst01:e1': {
+        ok: true,
+        data: { complete: true, tree: { role: 'row', name: 'Source' } },
+      },
+      'snapshot --root @sfirst01:e2': {
+        ok: true,
+        data: { complete: true, tree: { role: 'row', name: 'Other' } },
+      },
+    },
+    { platform: 'darwin' },
+  );
+  const target = { app: 'Mail', window: 'w-1' };
+  const inspected = await desktop.helper.request({ op: 'inspect', ...target });
+  const request = {
+    ...target,
+    op: 'drag',
+    ref: '@sfirst01:e1',
+    to: '@sfirst01:e2',
+    control: { role: 'row', name: 'Source' },
+    drop: { role: 'row', name: 'Destination' },
+    expected: inspected.state,
+  };
+  await assert.rejects(desktop.helper.request(request), /STALE_REF/);
+  assert.ok(!(await desktop.calls()).some((call) => call.startsWith('drag ')));
+  await desktop.helper.request({ ...request, drop: { role: 'row', name: 'Other' } });
+  assert.equal(
+    (await desktop.calls()).filter((call) =>
+      call.startsWith('drag --from @sfirst01:e1 --to @sfirst01:e2 --headed'),
+    ).length,
+    1,
+  );
+});
+
 test('computer use refuses a password focus or renamed control at delivery', async (t) => {
   const secured = (focused) => ({
     role: 'window',
@@ -14254,4 +15736,151 @@ test('runtime wake monitor tolerates a transient thaw failure and recovers an un
   await settle();
   assert.equal(checks, 8);
   assert.equal(recoveries, 2);
+});
+
+test('Nodsky helper computes changedRect, previews targets, honors requireConfirm and axOnly, and filters safe instant live commands', async () => {
+  const { computeChangedRect } = await import('../main/nodsky/capture.mjs');
+  const { isSafeInstantLiveCommand, matchLocalCommand } =
+    await import('../main/nodsky/local-commands.mjs');
+  const cols = 64;
+  const rows = 36;
+  const prev = Buffer.alloc(cols * rows * 4, 10);
+  const next = Buffer.from(prev);
+  assert.equal(computeChangedRect(prev, next, cols, rows), null);
+  const idx = (10 * cols + 20) * 4;
+  next[idx] = 250;
+  const rect = computeChangedRect(prev, next, cols, rows);
+  assert.ok(rect && rect.w > 0 && rect.h > 0 && rect.x >= 0 && rect.y >= 0);
+
+  assert.equal(isSafeInstantLiveCommand(matchLocalCommand('scroll down', 'en', 'darwin')), true);
+  assert.equal(isSafeInstantLiveCommand(matchLocalCommand('zoom in', 'en', 'darwin')), true);
+  assert.equal(isSafeInstantLiveCommand(matchLocalCommand('new tab', 'en', 'darwin')), true);
+  assert.equal(isSafeInstantLiveCommand(matchLocalCommand('click', 'en', 'darwin')), false);
+  assert.equal(isSafeInstantLiveCommand(matchLocalCommand('type hello', 'en', 'darwin')), false);
+
+  const root = await mkdtemp(join(tmpdir(), 'nodsky-live-gates-'));
+  const binary = join(root, 'agent-desktop');
+  const home = join(root, 'home');
+  await mkdir(home, { recursive: true });
+  await writeFile(binary, '#!/bin/sh\necho "[]"');
+  await chmod(binary, 0o755);
+  const previews = [];
+  const cleared = [];
+  const reviews = [];
+  const typed = [];
+  let focusedRole = 'button';
+  let focusedSecure = false;
+  let focusedPid = 42;
+  let fieldMatch = false;
+  let reviewAnswer = false;
+  const helper = createComputerHelper({
+    binary,
+    home,
+    platform: 'darwin',
+    commandOutput: async (file, args) => {
+      if (file === '/bin/ps')
+        return '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n';
+      if (file === '/usr/libexec/PlistBuddy') {
+        return String(args?.[1] ?? '').includes('CFBundleIdentifier')
+          ? 'com.google.Chrome\n'
+          : 'Google Chrome\n';
+      }
+      return '';
+    },
+    presence: {
+      ownPid: 999,
+      show() {},
+      hide() {},
+      focusSelf() {},
+      idleSeconds: () => 5,
+      clipboard: { save: async () => '', write: async () => {}, restore: async () => {} },
+    },
+    overlay: {
+      highlightTarget: async (step) => previews.push(step),
+      clear: () => cleared.push(true),
+    },
+    reviewPanel: {
+      approve: async (req) => {
+        reviews.push(req);
+        return reviewAnswer;
+      },
+    },
+    axAccess: {
+      run: async (method) => {
+        if (method === 'focusedMeta')
+          return { pid: focusedPid, secure: focusedSecure, focusedRole };
+        if (method === 'checkField')
+          return {
+            checked: true,
+            match: fieldMatch,
+            empty: !fieldMatch,
+            actualLength: fieldMatch ? 5 : 0,
+            role: 'textfield',
+            label: 'To',
+          };
+        return { pid: focusedPid, secure: focusedSecure, label: 'Unlabeled Canvas' };
+      },
+    },
+    nativeInput: {
+      backend: 'fake-koffi',
+      move() {},
+      click() {},
+      drag: async () => {},
+      scroll() {},
+      press() {},
+      type: async (value) => typed.push(value),
+    },
+  });
+
+  await helper.request({
+    op: 'live_preview',
+    displayBounds: { x: 0, y: 0, width: 1000, height: 800 },
+    liveStep: { action: 'click', x: 100, y: 200 },
+  });
+  assert.equal(previews.length, 1);
+  await helper.request({ op: 'live_preview', clear: true });
+  assert.equal(cleared.length, 1);
+
+  await assert.rejects(
+    helper.request({
+      op: 'live_step',
+      requireConfirm: true,
+      displayBounds: { x: 0, y: 0, width: 1000, height: 800 },
+      liveStep: { action: 'click', x: 100, y: 200 },
+    }),
+    /Cancelled/,
+  );
+  assert.equal(reviews.length, 1);
+
+  await assert.rejects(
+    helper.request({
+      op: 'live_step',
+      axOnly: true,
+      liveStep: { action: 'type', text: 'hello' },
+    }),
+    /AX_FOCUS_FAILED/,
+  );
+  assert.equal(typed.length, 0);
+
+  focusedRole = 'textfield';
+  await helper.request({
+    op: 'live_step',
+    axOnly: true,
+    liveStep: { action: 'type', text: 'hello' },
+  });
+  assert.deepEqual(typed, ['hello']);
+  focusedSecure = true;
+  const secureCheck = await helper.request({ op: 'check_field', expectedValue: 'secret' });
+  assert.deepEqual(secureCheck, { checked: false, secure: true });
+  focusedSecure = false;
+  focusedPid = 999;
+  const ownCheck = await helper.request({ op: 'check_field', expectedValue: 'hello' });
+  assert.deepEqual(ownCheck, { checked: false, blocked: true });
+  focusedPid = 42;
+  fieldMatch = true;
+  const okCheck = await helper.request({ op: 'check_field', expectedValue: 'hello' });
+  assert.equal(okCheck.checked, true);
+  assert.equal(okCheck.match, true);
+  assert.equal('value' in okCheck, false);
+  await rm(root, { recursive: true, force: true });
 });

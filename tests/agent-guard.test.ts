@@ -221,6 +221,216 @@ async function call(tools: Map<string, AgentTool>, name: string, args: Record<st
   return tools.get(name)!.execute(args);
 }
 
+test('Nodsky confines model tools to guarded desktop and browser actions and omits Nod history', async () => {
+  const actions: string[] = [];
+  await fixture(
+    async (tools, _emit, options, request) => {
+      assert.ok(options.restricted);
+      assert.deepEqual([...tools.keys()].sort(), [
+        'ask_user',
+        'batch',
+        'browse',
+        'desktop',
+        'moves',
+      ]);
+      assert.ok(
+        !JSON.stringify([
+          request,
+          options.systemPrompt,
+          options.ownerContext,
+          options.compactInstructions,
+        ]).includes('synthetic-private-history'),
+      );
+      await call(tools, 'desktop', { action: 'apps' });
+      await assert.rejects(call(tools, 'desktop', { action: 'keep_out', bundle: 'fixture' }));
+    },
+    {
+      nodsky: true,
+      computerUse: true,
+      history: [{ role: 'user', text: 'synthetic-private-history' }],
+      integration: async (name) => {
+        actions.push(name);
+        return { apps: [] };
+      },
+    },
+  );
+  assert.deepEqual(actions, ['COMPUTER_APPS']);
+});
+
+test('Nodsky scopes a mixed native batch and stops on a changed control without replay', async () => {
+  const calls: Array<[string, Record<string, unknown>]> = [];
+  const target = { pid: 11, window: 'w-1' };
+  const ref = '@sdraft01:e1';
+  const steps = [
+    { action: 'hover', ref },
+    { action: 'double_click', ref },
+    { action: 'key', keys: 'down' },
+  ];
+  await fixture(
+    async (tools) => {
+      await assert.rejects(
+        call(tools, 'batch', { ...target, steps: [...steps, { action: 'open' }] }),
+        /No steps ran/,
+      );
+    },
+    {
+      nodsky: true,
+      computerUse: true,
+      integration: async () => {
+        assert.fail('ran invalid batch');
+      },
+    },
+  );
+  await fixture(
+    async (tools) => {
+      await assert.rejects(
+        call(tools, 'batch', { ...target, steps }),
+        /1 completed steps.*changed control/,
+      );
+      await assert.rejects(call(tools, 'batch', { ...target, steps }), /paused/);
+    },
+    {
+      nodsky: true,
+      computerUse: true,
+      integration: async (name, args) => {
+        calls.push([name, args]);
+        if (name === 'COMPUTER_DOUBLE_CLICK') throw new Error('changed control');
+        return { done: true };
+      },
+    },
+  );
+  assert.deepEqual(calls, [
+    ['COMPUTER_HOVER', { ref, ...target }],
+    ['COMPUTER_DOUBLE_CLICK', { ref, ...target }],
+  ]);
+});
+
+test('Nodsky allows one replan for oversized batches and mixes coordinates with screen observe', async () => {
+  const calls: Array<[string, Record<string, unknown>]> = [];
+  const target = { pid: 11, window: 'w-1' };
+  const frame = 'f-0123456789abcdef';
+  await fixture(
+    async (tools) => {
+      const oversize = await call(tools, 'batch', {
+        ...target,
+        steps: Array.from({ length: 9 }, () => ({ action: 'wait', ms: 10 })),
+      });
+      assert.match(JSON.stringify(oversize), /at most 8/);
+      assert.equal(calls.length, 0);
+      await call(tools, 'batch', {
+        ...target,
+        steps: [
+          { action: 'click_at', frame, x: 500, y: 400 },
+          { action: 'annotate', kind: 'label', x: 500, y: 400, text: 'Clicked' },
+        ],
+        observe: 'screen',
+      });
+    },
+    {
+      nodsky: true,
+      computerUse: true,
+      integration: async (name, args) => {
+        calls.push([name, args]);
+        if (name === 'COMPUTER_SCREENSHOT') return { image: 'synthetic', frameId: frame };
+        return { done: true };
+      },
+    },
+  );
+  assert.deepEqual(
+    calls.map(([name]) => name),
+    ['COMPUTER_CLICK_AT', 'COMPUTER_ANNOTATE', 'COMPUTER_SCREENSHOT'],
+  );
+  assert.equal(calls[2]?.[1].screen, 0);
+});
+
+test('Nodsky validates a whole sequence before input and never replays a partial failure', async () => {
+  const keys: string[] = [];
+  const computer = fakeComputer({
+    act: async (_id, step) => {
+      if (step.action !== 'press') throw new Error('unexpected action');
+      keys.push(step.key!);
+      if (keys.length === 2) throw new Error('synthetic window changed');
+      return { url: 'https://example.test/', text: 'fixture' };
+    },
+  });
+  await fixture(
+    async (tools) => {
+      assert.ok(!tools.has('computer') && !tools.has('desktop'));
+    },
+    { computerUse: true },
+  );
+  await fixture(
+    async (tools) => {
+      await assert.rejects(call(tools, 'moves', { keys: ['ArrowDown', 'Enter'] }));
+      assert.equal(keys.length, 0);
+    },
+    { nodsky: true },
+    { computer },
+  );
+  await fixture(
+    async (tools) => {
+      await assert.rejects(call(tools, 'browse', { action: 'evaluate', script: '1' }));
+      assert.equal(keys.length, 0);
+    },
+    { nodsky: true },
+    { computer },
+  );
+  await fixture(
+    async (tools) => {
+      const batch = { keys: ['ArrowLeft', 'ArrowRight', 'ArrowDown'] };
+      await assert.rejects(call(tools, 'moves', batch), /synthetic window changed/);
+      await assert.rejects(call(tools, 'moves', batch));
+    },
+    { nodsky: true },
+    { computer },
+  );
+  assert.deepEqual(keys, ['ArrowLeft', 'ArrowRight']);
+});
+test('Nodsky yields before the next key when the owner intervenes', async () => {
+  let count = 0;
+  await fixture(
+    async (tools) => {
+      await call(tools, 'moves', { keys: ['ArrowLeft', 'ArrowRight'] });
+    },
+    { nodsky: true, hasQueuedMessages: async () => count > 0 },
+    {
+      computer: fakeComputer({
+        act: async () => {
+          count++;
+          return { url: 'https://example.test/', text: 'fixture' };
+        },
+        screenshot: async () => Buffer.from('frame'),
+        screenStatus: () => ({ state: 'live' }),
+      }),
+    },
+  );
+  assert.equal(count, 1);
+});
+
+test('Nodsky does not freeze the loop on a read-only or validation error', async () => {
+  let calls = 0;
+  await fixture(
+    async (tools) => {
+      await assert.rejects(call(tools, 'desktop', { action: 'find', pid: 1 }));
+      const result = await call(tools, 'desktop', { action: 'displays' });
+      assert.ok(result);
+    },
+    {
+      nodsky: true,
+      computerUse: true,
+      integration: async (action) => {
+        calls++;
+        if (action === 'COMPUTER_FIND') throw new Error('Supply text or role.');
+        return { displays: [] };
+      },
+    },
+    {
+      computer: fakeComputer({}),
+    },
+  );
+  assert.equal(calls, 2);
+});
+
 test('first-turn context excludes connected-account identity and preserves owner words', async () => {
   const accountName = 'Synthetic shared mailbox';
   const accountEmail = 'shared@example.test';

@@ -56,6 +56,7 @@ export type BotAvatar = z.infer<typeof botAvatarSchema>;
 export type BotStatus = 'idle' | 'working' | 'needs_you' | 'failed';
 
 export interface Bot {
+  nodsky?: boolean;
   id: string;
   name: string;
   job: string;

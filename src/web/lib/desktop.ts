@@ -96,6 +96,40 @@ type DesktopAppOpening = {
 
 type DesktopWindow = Window & {
   nodDesktop?: {
+    onSkyOpen?(listener: () => void): () => void;
+    onSkyError?(listener: (message: string) => void): () => void;
+    onSkyStatus?(listener: (message: string) => void): () => void;
+    watchSky?(id: string | null): Promise<boolean | undefined>;
+    resizeSky?(height: number, expanded?: boolean): Promise<void>;
+    runSkyLocal?(text: string): Promise<{
+      handled: boolean;
+      message?: string;
+      error?: string;
+      elapsedMs?: number;
+    }>;
+    getSkyPrefs?(): Promise<{
+      pointerMode: 'sensitive' | 'standard' | 'controller';
+      slowPointer: boolean;
+      shareControls: boolean;
+      language: string;
+      customInstructions: string;
+      speedTier: '' | 'fast' | 'ultrafast';
+      engine?: 'nod' | 'gemini-live';
+      geminiModel?: 'gemini-4-live' | 'gemini-3.8-live';
+      nativeBackend?: string;
+    }>;
+    setSkyPrefs?(
+      patch: Partial<{
+        pointerMode: 'sensitive' | 'standard' | 'controller';
+        slowPointer: boolean;
+        shareControls: boolean;
+        language: string;
+        customInstructions: string;
+        speedTier: '' | 'fast' | 'ultrafast';
+        engine: 'nod' | 'gemini-live';
+        geminiModel: 'gemini-4-live' | 'gemini-3.8-live';
+      }>,
+    ): Promise<Record<string, unknown> | undefined>;
     protocolVersion?: number;
     mode?: 'local' | 'remote';
     localRuntime?: LocalRuntime;
@@ -127,6 +161,7 @@ type DesktopWindow = Window & {
     getZoomFactor?(): Promise<number>;
     setZoomFactor?(factor: number): Promise<number>;
     removeAllData(): Promise<void>;
+    openSettings?(section?: DesktopSettingsSection): Promise<void>;
     onOpenSettings(listener: (section: DesktopSettingsSection) => void): () => void;
     onNavigate?(listener: (path: string) => void): () => void;
     openExternal(url: string): Promise<void>;
@@ -429,4 +464,8 @@ export function nativeFileMenu(id: string, image: boolean): Promise<string | nul
       nodDesktop: { fileMenu(id: string, image: boolean): Promise<string | null> };
     }
   ).nodDesktop.fileMenu(id, image);
+}
+
+export function skyBridge() {
+  return (window as DesktopWindow).nodDesktop;
 }

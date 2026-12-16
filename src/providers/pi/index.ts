@@ -43,7 +43,12 @@ import { audioContext, audioEntries, audioMessage, readsNativeAudio } from './au
 import { modelFailure, modelRequestError, piModelTrace, recordPiModelCall } from './traces.ts';
 import type { ModelTraces } from '../../ports/traces.ts';
 import type { ModelAccess } from '../../ports/models.ts';
-import type { Agent, AgentEvent, AgentToolResult } from '../../ports/agent.ts';
+import {
+  ModelRequestError,
+  type Agent,
+  type AgentEvent,
+  type AgentToolResult,
+} from '../../ports/agent.ts';
 import {
   closeInterruptedCalls,
   completeAssistantMessage,
@@ -516,6 +521,11 @@ export function createPiAgent(options: {
       if (disposed) throw new Error('The agent service has stopped.');
       const resolved = await options.resolve?.(input.model);
       const [access, ...backups] = resolved === undefined ? [] : [resolved].flat();
+      if (
+        input.yieldRound &&
+        (access?.provider !== 'openai' || access.method !== 'subscription' || backups.length)
+      )
+        throw new ModelRequestError('Nodsky requires a single ChatGPT subscription connection.');
       const chain = access ? [access, ...backups] : [];
       const shared = () =>
         Math.max(
@@ -709,7 +719,8 @@ export function createPiAgent(options: {
         Date.now() - cachedAt >= warmCache ||
         (last as { provider?: string }).provider !== model.provider ||
         ![model.id, connection?.textModel?.id].includes((last as { model?: string }).model);
-      const restartable = input.restricted === true && input.newRequest === true;
+      const restartable =
+        !input.yieldRound && input.restricted === true && input.newRequest === true;
       const priorTokens = restartable
         ? prior.reduce((total, message) => total + estimateTokens(message), 0)
         : 0;
@@ -868,7 +879,7 @@ export function createPiAgent(options: {
       const deferred =
         !input.restricted || budget.compact || input.tools.some((tool) => tool.deferred);
       const retry = {
-        enabled: true,
+        enabled: !input.yieldRound,
         baseDelayMs: 4000,
         ...(backups.length ? { maxRetries: 1 } : {}),
       };
@@ -1298,6 +1309,15 @@ export function createPiAgent(options: {
               );
             else await session.steer(message.text, message.images);
           }
+        if (
+          input.yieldRound &&
+          result?.action !== 'end' &&
+          turn.message.stopReason === 'toolUse' &&
+          turn.toolResults.length
+        ) {
+          input.yieldRound();
+          return { action: 'end' as const };
+        }
         return result ?? undefined;
       };
       const startEarly = (message: AssistantMessage, index: number) => {
@@ -1575,6 +1595,17 @@ export function createPiAgent(options: {
             if (dropFailedInput(manager)) session.refreshContext();
           }
         },
+        ...(input.yieldRound
+          ? {
+              nextRound: async () => {
+                try {
+                  await session.agent.continue();
+                } catch (error) {
+                  throw modelRequestError(error);
+                }
+              },
+            }
+          : {}),
         async abort() {
           await session.abort();
         },

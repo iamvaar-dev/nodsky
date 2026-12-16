@@ -3,8 +3,10 @@ import {
   autoUpdater,
   BrowserWindow,
   clipboard,
+  desktopCapturer,
   dialog,
   ipcMain,
+  globalShortcut,
   Menu,
   nativeImage,
   nativeTheme,
@@ -21,7 +23,7 @@ import {
   Tray,
   utilityProcess,
 } from 'electron';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {
@@ -56,6 +58,27 @@ import {
 } from './notifications.mjs';
 import { createAppPreferencesStore } from './app-preferences.mjs';
 import { createComputerHelper } from './computer-helper.mjs';
+import { cropLiveView } from './nodsky/capture.mjs';
+import { nodskyControls } from './nodsky.mjs';
+import { BarBounds, compactBar } from './nodsky/bar-bounds.mjs';
+import { Visibility } from './nodsky/visibility.mjs';
+import { createAxAccess } from './nodsky/ax-platform.mjs';
+import { pointerMode as normalizeSkyPointerMode } from './nodsky/input-guard.mjs';
+import {
+  isBlockedLocalBundle,
+  isDirectLocalCommand,
+  isSafeInstantLiveCommand,
+  isSystemShortcutLocal,
+  LocalCommands,
+} from './nodsky/local-commands.mjs';
+import { controlMap, pointTarget } from './nodsky/control-map.mjs';
+import { loadNativeInput } from './nodsky/native-input.mjs';
+import { Numbers, numberCommand } from './nodsky/numbers.mjs';
+import { createAnnotationOverlay } from './nodsky/overlay.mjs';
+import { pastePreservingClipboard } from './nodsky/paste.mjs';
+import { resolvePointTarget } from './nodsky/pointing.mjs';
+import { createReviewPanel } from './nodsky/review.mjs';
+import { isWorkflow, runWorkflowCommand } from './nodsky/workflows.mjs';
 import { createComputerOverlay } from './computer-overlay.mjs';
 import { createChatReadCursorStore } from './chat-read-cursors.mjs';
 import { chromiumFetch } from './chromium-fetch.mjs';
@@ -163,6 +186,127 @@ const systemAwake =
           void writeDiagnostic(`Windows keep-awake failed. ${reason}`).catch(() => {}),
       })
     : undefined;
+let skyWindow;
+let skyVisibility;
+let skyPrefs = {
+  pointerMode: process.platform === 'win32' ? 'standard' : 'sensitive',
+  slowPointer: false,
+  shareControls: true,
+  language: 'auto',
+  customInstructions: '',
+  speedTier: '',
+  provider: 'chatgpt',
+  model: '',
+  engine: 'nod',
+  geminiModel: 'gemini-4-live',
+};
+const skyLocalCommands = new LocalCommands();
+const skyPidBundles = new Map();
+const skyNativeInput = loadNativeInput();
+const skyAxAccess = createAxAccess();
+const skyOverlay = createAnnotationOverlay({ BrowserWindow, screen });
+const skyReviewPanel = createReviewPanel({
+  BrowserWindow,
+  ipcMain,
+  globalShortcut,
+  screen,
+  overlay: skyOverlay,
+});
+const skyNumbers = new Numbers({
+  map: async () => {
+    if (!skyAxAccess) return [];
+    const snapshot = await skyAxAccess.run('snapshot');
+    return controlMap(snapshot, screen.getPrimaryDisplay().bounds);
+  },
+  matches: async (target) => Boolean(await skyAxAccess?.run('matches', target)),
+  size: () => {
+    const { width, height } = screen.getPrimaryDisplay().bounds;
+    return { width, height };
+  },
+  show: (points) => skyOverlay.showNumbers(points, screen.getPrimaryDisplay().bounds),
+  hide: () => skyOverlay.clear(),
+  release: () => skyOverlay.clear(),
+  click: async (item) => {
+    const allowed = await skyReviewPanel.approve({
+      action: 'click',
+      details: `${item.role}: ${item.name}`,
+      step: { action: 'click', x: item.x, y: item.y },
+    });
+    if (!allowed) throw new Error('Action cancelled.');
+    if (item.role === 'button') {
+      const pressed = await skyAxAccess?.run('press', item.target).catch(() => false);
+      if (pressed) return;
+    }
+    if (!skyNativeInput) throw new Error('Native input driver is unavailable.');
+    const bounds = screen.getPrimaryDisplay().bounds;
+    const point = {
+      x: bounds.x + Math.min(bounds.width - 1, Math.round((item.x * bounds.width) / 1000)),
+      y: bounds.y + Math.min(bounds.height - 1, Math.round((item.y * bounds.height) / 1000)),
+    };
+    const parked = skyVisibility?.park(point, { force: true }) ?? false;
+    try {
+      if (parked) await new Promise((resolve) => setTimeout(resolve, 35));
+      skyNativeInput.move(point);
+      skyNativeInput.click(point, 'left', 1);
+    } finally {
+      if (parked) skyVisibility?.restore();
+    }
+  },
+});
+function sendSkyEvent(channel, payload) {
+  if (skyWindow && !skyWindow.isDestroyed()) skyWindow.webContents.send(channel, payload);
+  else if (engineWindow && !engineWindow.isDestroyed())
+    engineWindow.webContents.send(channel, payload);
+}
+let delegatedRun;
+function releaseDelegatedRun(id) {
+  if (!id || delegatedRun !== id) return;
+  delegatedRun = undefined;
+  if (!skyControls.activeRun || skyControls.activeRun === id) skyControls.watch(undefined);
+}
+const skyControls = nodskyControls({
+  shortcuts: globalShortcut,
+  point: () => screen.getCursorScreenPoint(),
+  typing: () => skyNativeInput?.typing?.() ?? false,
+  pointerMode: () => skyPrefs.pointerMode,
+  onError: (message) => sendSkyEvent('nod:sky-error', message),
+  escapeHide: () => {
+    if (skyWindow && !skyWindow.isDestroyed()) skyWindow.hide();
+  },
+  show: () => {
+    if (skyWindow && !skyWindow.isDestroyed()) {
+      if (skyWindow.isMinimized()) skyWindow.restore();
+      skyWindow.show();
+      skyWindow.focus();
+      skyWindow.webContents.send('nod:sky-open');
+    } else if (engineWindow && !engineWindow.isDestroyed()) {
+      engineWindow.webContents.send('nod:sky-open');
+    }
+  },
+  stop: (id, reason) => {
+    skyLocalCommands.reset();
+    skyNumbers.clear();
+    skyOverlay.clear();
+    void computerHelper.cancel().catch(() => {});
+    void engineRequest('/api/nodsky/live/stop', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    }).catch(() => {});
+    if (id === delegatedRun) return;
+    void engineRequest('/api/thread/stop', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ botId: id }),
+    })
+      .then(async (response) => {
+        if (!response.ok)
+          throw new Error((await response.json()).error || 'Stop returned HTTP ' + response.status);
+        if (reason) sendSkyEvent('nod:sky-status', `Paused (${reason.replaceAll('_', ' ')}).`);
+      })
+      .catch((error) => sendSkyEvent('nod:sky-error', `Nodsky could not stop: ${error.message}`));
+  },
+});
 const computerOverlay = createComputerOverlay({
   onStop: () => {
     void computerHelper.cancel();
@@ -176,6 +320,76 @@ const computerOverlay = createComputerOverlay({
 });
 const computerHelper = createComputerHelper({
   presence: computerOverlay,
+  ownerIdleSeconds: 0,
+  returnFocus: false,
+  nativeInput: skyNativeInput,
+  downloadsDirectory: () => app.getPath('downloads'),
+  axAccess: skyAxAccess,
+  liveCapture: async (region) => {
+    if (
+      process.platform === 'darwin' &&
+      systemPreferences.getMediaAccessStatus?.('screen') === 'denied'
+    )
+      throw new Error(
+        'PERM_DENIED: macOS Screen Recording permission is denied for Nod. Grant Screen Recording in System Settings > Privacy & Security, then retry.',
+      );
+    const display = screen.getPrimaryDisplay();
+    const aspect = display.bounds.width / Math.max(1, display.bounds.height);
+    const edge = region
+      ? Math.min(4096, Math.max(display.bounds.width, display.bounds.height) * display.scaleFactor)
+      : 1600;
+    const thumbWidth = aspect >= 1 ? edge : Math.max(1, Math.round(edge * aspect));
+    const thumbHeight = aspect >= 1 ? Math.max(1, Math.round(edge / aspect)) : edge;
+    const sources = await desktopCapturer.getSources({
+      types: ['screen'],
+      thumbnailSize: { width: thumbWidth, height: thumbHeight },
+    });
+    const source =
+      sources.find((item) => String(item.display_id) === String(display.id)) ?? sources[0];
+    if (!source || source.thumbnail.isEmpty())
+      throw new Error('ACTION_FAILED: Screen Recording returned an empty frame.');
+    const matchedDisplay =
+      screen.getAllDisplays().find((item) => String(item.id) === String(source.display_id)) ??
+      display;
+    if (region) return cropLiveView(source.thumbnail, matchedDisplay.bounds, region);
+    const size = source.thumbnail.getSize();
+    const targetAspect = matchedDisplay.bounds.width / Math.max(1, matchedDisplay.bounds.height);
+    const targetW =
+      Math.max(size.width, size.height) > 1600
+        ? targetAspect >= 1
+          ? 1600
+          : Math.max(1, Math.round(1600 * targetAspect))
+        : size.width;
+    const targetH =
+      Math.max(size.width, size.height) > 1600
+        ? targetAspect >= 1
+          ? Math.max(1, Math.round(1600 / targetAspect))
+          : 1600
+        : size.height;
+    const scaled =
+      targetW !== size.width || targetH !== size.height
+        ? source.thumbnail.resize({ width: targetW, height: targetH, quality: 'best' })
+        : source.thumbnail;
+    return {
+      image: scaled.toJPEG(88).toString('base64'),
+      bounds: matchedDisplay.bounds,
+    };
+  },
+  hasAccessibility: () =>
+    process.platform !== 'darwin' ||
+    Boolean(systemPreferences.isTrustedAccessibilityClient?.(false)),
+  overlay: skyOverlay,
+  reviewPanel: skyReviewPanel,
+  skyControls,
+  parkSky: (point) => skyVisibility?.park(point, { force: true }) ?? false,
+  restoreSky: () => skyVisibility?.restore(),
+  slowPointer: () => Boolean(skyPrefs.slowPointer),
+  createImage: (dataUrl) => nativeImage.createFromDataURL(dataUrl),
+  copyImageToClipboard: (pngBuffer) => {
+    clipboard.writeImage(nativeImage.createFromBuffer(pngBuffer));
+  },
+  overlayRects: () =>
+    skyWindow && !skyWindow.isDestroyed() && skyWindow.isVisible() ? [skyWindow.getBounds()] : [],
   binary: join(
     agentDesktop,
     app.isPackaged
@@ -194,11 +408,21 @@ const computerHelper = createComputerHelper({
   home: join(profileRoot, 'computer-use'),
   sandboxed: process.platform === 'linux' && Boolean(process.env.FLATPAK_ID),
   requestPermission: async (which) => {
-    if (which === 'accessibility') systemPreferences.isTrustedAccessibilityClient(true);
-    else
-      await shell.openExternal(
-        'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
-      );
+    if (which === 'accessibility') {
+      systemPreferences.isTrustedAccessibilityClient(true);
+      if (!systemPreferences.isTrustedAccessibilityClient(false))
+        await shell.openExternal(
+          'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
+        );
+    } else {
+      await desktopCapturer
+        .getSources({ types: ['screen'], thumbnailSize: { width: 1, height: 1 } })
+        .catch(() => {});
+      if (systemPreferences.getMediaAccessStatus?.('screen') !== 'granted')
+        await shell.openExternal(
+          'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
+        );
+    }
   },
 });
 const freshLocalProfile = await stat(profileRoot).then(
@@ -1355,6 +1579,11 @@ async function openExternal(value) {
   await shell.openExternal(url.href);
 }
 
+function isSkyWindow(url) {
+  if (!trustedAppURL(url)) return false;
+  const target = new URL(url);
+  return target.searchParams.has('nodsky') && target.pathname.startsWith('/bot/');
+}
 function protectWindow(window, origin) {
   if (origin) trackZoomFactor(window);
   window.on('close', () => window.once('closed', () => setTimeout(appClosed, 0)));
@@ -1366,12 +1595,27 @@ function protectWindow(window, origin) {
   });
   window.webContents.setWindowOpenHandler(({ url }) => {
     if (quitting) return { action: 'deny' };
-    if (origin && trustedAppURL(url))
+    if (origin && trustedAppURL(url)) {
+      const sky = isSkyWindow(url);
       return {
         action: 'allow',
         overrideBrowserWindowOptions: {
-          width: 1100,
-          height: 820,
+          ...(sky
+            ? {
+                width: compactBar.width,
+                height: compactBar.height,
+                minWidth: 320,
+                minHeight: 54,
+                frame: false,
+                transparent: true,
+                hasShadow: false,
+                resizable: false,
+                backgroundColor: '#00000000',
+                skipTaskbar: true,
+                alwaysOnTop: true,
+                title: 'Nodsky',
+              }
+            : { width: 1100, height: 820 }),
           webPreferences: {
             preload: join(desktopRoot, 'preload', 'engine.cjs'),
             ...rendererSecurity,
@@ -1380,10 +1624,21 @@ function protectWindow(window, origin) {
           },
         },
       };
+    }
     void openExternal(url).catch(() => {});
     return { action: 'deny' };
   });
-  window.webContents.on('did-create-window', (child) => {
+  window.webContents.on('did-create-window', (child, { url }) => {
+    if (isSkyWindow(url)) {
+      skyWindow = child;
+      skyVisibility = new Visibility(child);
+      child.on('closed', () => {
+        if (skyWindow === child) {
+          skyWindow = undefined;
+          skyVisibility = undefined;
+        }
+      });
+    }
     engineWindows.add(child);
     protectWindow(child, engineOrigin);
     child.on('closed', () => engineWindows.delete(child));
@@ -1678,6 +1933,7 @@ function showEngine({ focus = true } = {}) {
   engineWindow.on('closed', () => {
     pendingRenderers.delete(window);
     engineWindows.delete(window);
+    if (window === engineWindow) skyControls.dispose();
     if (engineWindow === window) engineWindow = undefined;
   });
   const destination = nativePreferencesPending
@@ -1837,10 +2093,53 @@ function baseEnvironment() {
 
 async function answerComputer(child, { id, request }) {
   if (typeof id !== 'string' || !request || typeof request !== 'object') return;
-  const answer = await computerHelper.request(request).then(
-    (result) => ({ result }),
-    (error) => ({ error: error.message }),
-  );
+  const answer = await Promise.resolve()
+    .then(async () => {
+      if (request.op === 'live_begin') {
+        if (!request.runId || delegatedRun || skyControls.activeRun)
+          throw new Error('Another Nodsky task is controlling the desktop.');
+        delegatedRun = request.runId;
+        skyControls.watch(delegatedRun);
+        return { watching: true };
+      }
+      if (request.op === 'live_end') {
+        releaseDelegatedRun(request.runId);
+        return { watching: false };
+      }
+      if (
+        ['live_step', 'live_wallpaper'].includes(request.op) &&
+        (delegatedRun || request.runId) &&
+        (!delegatedRun || request.runId !== delegatedRun || skyControls.activeRun !== delegatedRun)
+      )
+        throw new Error('Stopped before delegated desktop input.');
+      const start =
+        Number.isFinite(request.fromPoint?.x) && Number.isFinite(request.fromPoint?.y)
+          ? request.fromPoint
+          : Number.isFinite(request.x) && Number.isFinite(request.y)
+            ? { x: request.x, y: request.y }
+            : undefined;
+      const end =
+        Number.isFinite(request.toX) && Number.isFinite(request.toY)
+          ? { x: request.toX, y: request.toY }
+          : start;
+      const finish = skyControls.beforeInput(
+        request.op === 'live_step' && delegatedRun ? 'click_at' : request.op,
+        {
+          runId: typeof request.runId === 'string' ? request.runId : undefined,
+          start,
+          end,
+        },
+      );
+      try {
+        return await computerHelper.request(request);
+      } finally {
+        finish?.();
+      }
+    })
+    .then(
+      (result) => ({ result }),
+      (error) => ({ error: error.message }),
+    );
   if (engine === child) child.postMessage({ type: 'nod-computer-result', id, ...answer });
 }
 
@@ -3603,6 +3902,7 @@ async function startEngine({ database, signal }) {
           durationMs: Date.now() - started,
         },
       ).catch(() => {});
+    releaseDelegatedRun(delegatedRun);
     engine = undefined;
     enginePreferencesReady = false;
     engineOrigin = '';
@@ -4207,6 +4507,421 @@ else {
         headers: authenticationHeaders,
         window: () => engineWindow,
         icon: join(desktopRoot, 'assets/nod-macos.png'),
+      });
+      app.on('will-quit', () => {
+        skyControls.dispose();
+        skyOverlay.destroy();
+        skyAxAccess.close();
+      });
+      screen.on?.('display-metrics-changed', () => {
+        computerHelper.clearDisplayCache?.();
+        skyControls.abortOnDisplayChange();
+        skyOverlay.clear();
+      });
+      const skyPrefsPath = join(profileRoot, 'nodsky.json');
+      void readFile(skyPrefsPath, 'utf8')
+        .then((raw) => {
+          const savedSky = JSON.parse(raw);
+          if (savedSky && typeof savedSky === 'object') {
+            const migrated = savedSky.prefsVersion === 2;
+            skyPrefs = {
+              ...skyPrefs,
+              ...savedSky,
+              ...(migrated ? {} : { shareControls: true, slowPointer: false }),
+              prefsVersion: 2,
+              pointerMode: normalizeSkyPointerMode(savedSky.pointerMode),
+              engine: savedSky.engine === 'gemini-live' ? 'gemini-live' : 'nod',
+              geminiModel:
+                savedSky.geminiModel === 'gemini-3.8-live' ? 'gemini-3.8-live' : 'gemini-4-live',
+            };
+            if (!migrated)
+              void writeFile(skyPrefsPath, JSON.stringify(skyPrefs, null, 2), {
+                mode: 0o600,
+              }).catch(() => {});
+          }
+        })
+        .catch(() => {});
+      const isSkySender = (event) =>
+        isEngine(event) &&
+        !remoteConnection &&
+        (engineWindow?.webContents === event.sender || skyWindow?.webContents === event.sender);
+      ipcMain.handle('nod:sky-prefs-get', (event) => {
+        if (!isSkySender(event)) return undefined;
+        return {
+          ...skyPrefs,
+          nativeBackend: skyNativeInput?.backend ?? 'agent-desktop',
+          reviewPanelActive: skyReviewPanel.reviewing(),
+        };
+      });
+      ipcMain.handle('nod:sky-prefs-set', async (event, patch) => {
+        if (!isSkySender(event) || !patch || typeof patch !== 'object') return undefined;
+        const next = {
+          ...skyPrefs,
+          prefsVersion: 2,
+          ...(typeof patch.pointerMode === 'string'
+            ? { pointerMode: normalizeSkyPointerMode(patch.pointerMode) }
+            : {}),
+          ...(typeof patch.slowPointer === 'boolean' ? { slowPointer: patch.slowPointer } : {}),
+          ...(typeof patch.shareControls === 'boolean'
+            ? { shareControls: patch.shareControls }
+            : {}),
+          ...(typeof patch.language === 'string' ? { language: patch.language.slice(0, 20) } : {}),
+          ...(typeof patch.customInstructions === 'string'
+            ? { customInstructions: patch.customInstructions.slice(0, 2000) }
+            : {}),
+          ...(typeof patch.speedTier === 'string'
+            ? {
+                speedTier: ['', 'fast', 'ultrafast'].includes(patch.speedTier)
+                  ? patch.speedTier
+                  : '',
+              }
+            : {}),
+          ...(patch.engine === 'nod' || patch.engine === 'gemini-live'
+            ? { engine: patch.engine }
+            : {}),
+          ...(patch.geminiModel === 'gemini-4-live' || patch.geminiModel === 'gemini-3.8-live'
+            ? { geminiModel: patch.geminiModel }
+            : {}),
+        };
+        skyPrefs = next;
+        skyControls.setPointerMode();
+        await mkdir(profileRoot, { recursive: true, mode: 0o700 });
+        await writeFile(skyPrefsPath, JSON.stringify(next, null, 2), { mode: 0o600 });
+        return { ...next, nativeBackend: skyNativeInput?.backend ?? 'agent-desktop' };
+      });
+      ipcMain.handle('nod:sky-local', async (event, text) => {
+        if (!isSkySender(event) || typeof text !== 'string' || !text.trim())
+          return { handled: false };
+        const startedAt = performance.now();
+        if (delegatedRun)
+          return {
+            handled: true,
+            error: 'A delegated task is using the Mac. Stop it before sending another command.',
+          };
+        const numCmd = numberCommand(text, skyNumbers.active);
+        if (numCmd !== undefined) {
+          try {
+            const state = await engineRequest('/api/computer-use', { method: 'GET' })
+              .then((response) => (response.ok ? response.json() : null))
+              .catch(() => null);
+            if (!state?.enabled)
+              return {
+                handled: true,
+                error: 'Turn on computer use in Nodsky settings first.',
+              };
+            const message = await skyNumbers.run(numCmd);
+            return {
+              handled: true,
+              message,
+              elapsedMs: Math.round(performance.now() - startedAt),
+            };
+          } catch (error) {
+            return {
+              handled: true,
+              error: error instanceof Error ? error.message : String(error),
+            };
+          }
+        }
+        if (isWorkflow(text)) {
+          try {
+            const state = await engineRequest('/api/computer-use', { method: 'GET' })
+              .then((response) => (response.ok ? response.json() : null))
+              .catch(() => null);
+            if (!state?.enabled && !/^list\s+workflows/i.test(text.trim()))
+              return {
+                handled: true,
+                error: 'Turn on computer use in Nodsky settings first.',
+              };
+            const keptOut = Array.isArray(state?.keptOut) ? state.keptOut : [];
+            const message = await runWorkflowCommand(text, {
+              directory: profileRoot,
+              map: async () => {
+                if (!skyAxAccess) return [];
+                const snapshot = await skyAxAccess.run('snapshot');
+                return controlMap(snapshot, screen.getPrimaryDisplay().bounds);
+              },
+              matches: async (target) => Boolean(await skyAxAccess?.run('matches', target)),
+              execute: async (wfStep) => {
+                if (wfStep.action === 'label') {
+                  await skyOverlay.show(wfStep, screen.getPrimaryDisplay().bounds);
+                  return;
+                }
+                if (wfStep.action === 'open') {
+                  if (
+                    !wfStep.bundle ||
+                    isBlockedLocalBundle(wfStep.bundle, keptOut, { allowEditor: true })
+                  )
+                    throw new Error(`${wfStep.name ?? wfStep.text} is blocked or kept out.`);
+                  if (process.platform === 'darwin')
+                    await new Promise((resolve, reject) =>
+                      execFile(
+                        '/usr/bin/open',
+                        ['-b', wfStep.bundle],
+                        { timeout: 5000 },
+                        (error) => (error ? reject(error) : resolve()),
+                      ),
+                    );
+                  return;
+                }
+                if (wfStep.action === 'click' && wfStep.item) {
+                  const allowed = await skyReviewPanel.approve({
+                    action: 'click',
+                    details: `${wfStep.item.role}: ${wfStep.item.name}`,
+                    step: { action: 'click', x: wfStep.item.x, y: wfStep.item.y },
+                  });
+                  if (!allowed) throw new Error('Action cancelled.');
+                  if (wfStep.item.role === 'button') {
+                    const pressed = await skyAxAccess
+                      ?.run('press', wfStep.item.target)
+                      .catch(() => false);
+                    if (pressed) return;
+                  }
+                  const bounds = screen.getPrimaryDisplay().bounds;
+                  const point = {
+                    x:
+                      bounds.x +
+                      Math.min(bounds.width - 1, Math.round((wfStep.x * bounds.width) / 1000)),
+                    y:
+                      bounds.y +
+                      Math.min(bounds.height - 1, Math.round((wfStep.y * bounds.height) / 1000)),
+                  };
+                  skyNativeInput?.move(point);
+                  skyNativeInput?.click(point, 'left', 1);
+                  return;
+                }
+                if (wfStep.action === 'scroll') {
+                  skyNativeInput?.scroll(wfStep.dy ?? 0, 0);
+                  return;
+                }
+                if (wfStep.action === 'press') {
+                  if (isSystemShortcutLocal(wfStep.keys, process.platform))
+                    throw new Error(`${wfStep.keys} is a system shortcut.`);
+                  skyNativeInput?.press(wfStep.keys);
+                  return;
+                }
+                if (wfStep.action === 'type') {
+                  await skyNativeInput?.type(wfStep.text);
+                }
+              },
+            });
+            return {
+              handled: true,
+              message,
+              elapsedMs: Math.round(performance.now() - startedAt),
+            };
+          } catch (error) {
+            return {
+              handled: true,
+              error: error instanceof Error ? error.message : String(error),
+            };
+          }
+        }
+        const step = skyLocalCommands.match(text, skyPrefs.language, process.platform);
+        if (skyPrefs.engine === 'gemini-live' && !isSafeInstantLiveCommand(step))
+          return { handled: false };
+        if (step && isDirectLocalCommand(step)) {
+          if (step.action === 'label') {
+            await skyOverlay.show(step, screen.getPrimaryDisplay().bounds);
+            return {
+              handled: true,
+              message: `Marked “${step.text}”`,
+              elapsedMs: Math.round(performance.now() - startedAt),
+            };
+          }
+          const state = await engineRequest('/api/computer-use', { method: 'GET' })
+            .then((response) => (response.ok ? response.json() : null))
+            .catch(() => null);
+          if (!state?.enabled)
+            return {
+              handled: true,
+              error: 'Turn on computer use in Nodsky settings first.',
+            };
+          const keptOut = Array.isArray(state.keptOut) ? state.keptOut : [];
+          if (step.action === 'open') {
+            if (!step.bundle || isBlockedLocalBundle(step.bundle, keptOut, { allowEditor: true }))
+              return {
+                handled: true,
+                error: `${step.name ?? step.text} is blocked or kept out.`,
+              };
+            if (process.platform === 'darwin') {
+              await new Promise((resolve, reject) =>
+                execFile('/usr/bin/open', ['-b', step.bundle], { timeout: 5000 }, (error) =>
+                  error ? reject(error) : resolve(),
+                ),
+              );
+              return {
+                handled: true,
+                message: `Opened ${step.name}`,
+                elapsedMs: Math.round(performance.now() - startedAt),
+              };
+            }
+            return { handled: false };
+          }
+          if (!skyNativeInput) return { handled: false };
+          if (
+            process.platform === 'darwin' &&
+            !systemPreferences.isTrustedAccessibilityClient?.(false)
+          )
+            return {
+              handled: true,
+              error: 'Allow Accessibility in System Settings to control apps.',
+            };
+          const meta = await skyAxAccess?.run('focusedMeta').catch(() => null);
+          if (meta?.secure)
+            return {
+              handled: true,
+              error: 'A password field has focus, so Nodsky sent nothing.',
+            };
+          if (step.action === 'scroll') {
+            skyNativeInput.scroll(step.dy, 0);
+            skyLocalCommands.completed(step);
+            return {
+              handled: true,
+              message: step.dy > 0 ? 'Scrolled down' : 'Scrolled up',
+              elapsedMs: Math.round(performance.now() - startedAt),
+            };
+          }
+          if (meta?.pid && process.platform === 'darwin') {
+            const cachedBundle = skyPidBundles.get(meta.pid);
+            let bundleId =
+              cachedBundle && Date.now() - cachedBundle.at < 5_000 ? cachedBundle.id : undefined;
+            if (bundleId === undefined) {
+              const pathOut = await new Promise((resolve) =>
+                execFile(
+                  '/bin/ps',
+                  ['-o', 'comm=', '-p', String(meta.pid)],
+                  { timeout: 2000 },
+                  (error, stdout) => resolve(error ? '' : String(stdout).trim()),
+                ),
+              );
+              const appMatch = pathOut.match(/^(.*?\.app)\/Contents\/MacOS\//);
+              bundleId = appMatch
+                ? await new Promise((resolve) =>
+                    execFile(
+                      '/usr/libexec/PlistBuddy',
+                      [
+                        '-c',
+                        'Print :CFBundleIdentifier',
+                        join(appMatch[1], 'Contents', 'Info.plist'),
+                      ],
+                      { timeout: 2000 },
+                      (error, stdout) => resolve(error ? '' : String(stdout).trim()),
+                    ),
+                  )
+                : '';
+              if (skyPidBundles.size >= 64) skyPidBundles.clear();
+              skyPidBundles.set(meta.pid, { id: bundleId, at: Date.now() });
+            }
+            if (isBlockedLocalBundle(bundleId, keptOut))
+              return {
+                handled: true,
+                error: 'That app is blocked or kept out, so Nodsky sent nothing.',
+              };
+          }
+          if (step.action === 'click') {
+            const cursor = screen.getCursorScreenPoint();
+            skyNativeInput.click(cursor, 'left', 1);
+            return {
+              handled: true,
+              message: 'Clicked',
+              elapsedMs: Math.round(performance.now() - startedAt),
+            };
+          }
+          if (step.action === 'press') {
+            if (isSystemShortcutLocal(step.keys, process.platform))
+              return {
+                handled: true,
+                error: `${step.keys} is a system shortcut, so Nodsky sent nothing.`,
+              };
+            const runPress = () => skyNativeInput.press(step.keys);
+            if (step.keys.trim().toLowerCase() === 'escape')
+              await skyControls.withEscapePassthrough(async () => runPress());
+            else runPress();
+            return {
+              handled: true,
+              message: `Pressed ${step.keys}`,
+              elapsedMs: Math.round(performance.now() - startedAt),
+            };
+          }
+          if (step.action === 'type') {
+            if (
+              /[\r\n]/.test(step.text) &&
+              typeof globalThis.ClipboardItem === 'function' &&
+              typeof clipboard.read === 'function'
+            ) {
+              await pastePreservingClipboard(step.text, {
+                places: [clipboard],
+                ClipboardItem: globalThis.ClipboardItem,
+                send: async () =>
+                  skyNativeInput.press(process.platform === 'darwin' ? 'cmd+v' : 'ctrl+v'),
+              });
+            } else {
+              skyNativeInput.type(step.text);
+            }
+            return {
+              handled: true,
+              message: 'Typed text',
+              elapsedMs: Math.round(performance.now() - startedAt),
+            };
+          }
+        }
+        if (!pointTarget(text, skyPrefs.language)) return { handled: false };
+        const primaryBounds = screen.getPrimaryDisplay().bounds;
+        const pointed = await resolvePointTarget({
+          text,
+          language: skyPrefs.language,
+          ax: skyAxAccess,
+          bounds: primaryBounds,
+          readFrame: async () => {
+            const shot = await computerHelper
+              .request({ op: 'screenshot', screen: 0 })
+              .catch(() => null);
+            return shot?.image ?? null;
+          },
+          createImage: (dataUrl) => nativeImage.createFromDataURL(dataUrl),
+          showLabel: (item) => skyOverlay.show(item, primaryBounds),
+        }).catch(() => null);
+        if (pointed)
+          return {
+            handled: true,
+            message: `Marked · ${pointed.text} (${pointed.source})`,
+            elapsedMs: Math.round(performance.now() - startedAt),
+          };
+        return { handled: false };
+      });
+      const skyBarBounds = new BarBounds();
+      ipcMain.handle('nod:sky-resize', (event, height, expanded) => {
+        if (!isSkySender(event) || !skyWindow || skyWindow.isDestroyed()) return;
+        const current = skyWindow.getBounds();
+        const area = screen.getDisplayMatching(current).workArea;
+        const next = skyBarBounds.place(
+          area,
+          current,
+          Number.isFinite(Number(height)) ? Number(height) : compactBar.height,
+          Boolean(expanded),
+        );
+        skyWindow.setBounds(next, false);
+      });
+      ipcMain.handle('nod:sky-watch', async (event, id) => {
+        if (!isSkySender(event)) return;
+        if (
+          id !== null &&
+          (typeof id !== 'string' ||
+            !/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(id))
+        )
+          throw new Error('Invalid Nodsky session.');
+        if (delegatedRun) {
+          if (!id) return skyControls.enable();
+          await computerHelper.cancel();
+          await engineRequest('/api/nodsky/live/stop', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: '{}',
+          });
+          releaseDelegatedRun(delegatedRun);
+        }
+        skyControls.watch(id ?? undefined);
+        return skyControls.enable();
       });
       ipcMain.handle('nod:renderer-ready', (event) => {
         const window = isSetup(event)

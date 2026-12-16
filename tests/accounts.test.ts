@@ -5577,6 +5577,47 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
     assert.equal(owner.view().unpricedPreparationModel, undefined);
   });
 
+  test('Nodsky defaults to ChatGPT, accepts an explicit vision model, and excludes backups', async (t) => {
+    const f = await fixture(t);
+    const catalog = await f.backend.catalog('openai', 'api_key', {
+      type: 'api_key',
+      key: 'fixture-sky',
+    });
+    const owner = await f.create('fixture-sky', {
+      ...f.backend,
+      catalog: async () => catalog,
+      signIn: stubSignIn(async () => subscriptionCredential()),
+    });
+    await owner.addKey('openai', 'fixture-sky');
+    const key = owner.view().selection!;
+    assert.throws(() => owner.nodskyModel());
+    const signIn = await owner.start('openai');
+    await owner.complete(
+      new URL(`http://127.0.0.1:1455/auth/callback?state=${signIn.attempt}&code=fixture`),
+    );
+    await owner.select(key);
+    await owner.setBackups([key]);
+    const defaultWork = owner.workModel({ kind: 'chat', nodsky: true });
+    assert.equal(defaultWork.selection.modelId, 'gpt-6.3-astra');
+    assert.equal(defaultWork.selection.effort, 'low');
+    assert.deepEqual(
+      (await owner.candidates(defaultWork.selection)).map((item) => item.method),
+      ['subscription'],
+    );
+    const explicit = owner.workModel({
+      kind: 'chat',
+      nodsky: true,
+      task: { ...key, serviceTier: 'priority' },
+    });
+    assert.equal(explicit.selection.connectionId, key.connectionId);
+    assert.equal(explicit.selection.serviceTier, 'priority');
+    assert.deepEqual(
+      (await owner.candidates(explicit.selection)).map((item) => item.serviceTier),
+      ['priority'],
+    );
+    assert.deepEqual(owner.view().selection, key);
+  });
+
   test('classification keeps subscription access on the approved small model', async (t) => {
     const f = await fixture(t);
     const catalog = await f.backend.catalog('openai', 'api_key', {

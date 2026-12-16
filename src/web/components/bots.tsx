@@ -1,3 +1,4 @@
+import { skyBridge } from '../lib/desktop';
 import {
   Suspense,
   createContext,
@@ -407,7 +408,7 @@ function RemoveBotDialog({
 const sidebarFootPaths = new Set(['/apps', '/channels', '/artifacts']);
 
 export function BotNav({
-  bots,
+  bots: allBots,
   activity,
   activeId,
   mainActive,
@@ -435,6 +436,36 @@ export function BotNav({
   onSettings(): void;
   rail?: boolean;
 }) {
+  const sky = allBots.find((bot) => bot.nodsky);
+  const bots = allBots.filter((bot) => !bot.nodsky);
+  const [opening, setOpening] = useState(false);
+  const [issue, setIssue] = useState('');
+  useEffect(
+    () =>
+      skyBridge()?.onSkyOpen?.(() => {
+        if (!opening) void launch();
+      }),
+    [opening, sky?.id],
+  );
+  async function launch() {
+    const show = (id: string) => {
+      const path = botPath(id);
+      const popup = window.open(path + '?nodsky', 'nodsky', 'popup,width=530,height=510');
+      if (popup) popup.focus();
+      else onNavigate(path);
+    };
+    if (sky) return show(sky.id);
+    setOpening(true);
+    try {
+      const created = await api<Bot>('/api/nodsky', { method: 'POST' });
+      botsChanged();
+      show(created.id);
+    } catch (error) {
+      setIssue(errorMessage(error));
+    } finally {
+      setOpening(false);
+    }
+  }
   const known = useRef<Set<string> | null>(null);
   const [fresh, setFresh] = useState<Set<string>>(new Set());
   const [menu, setMenu] = useState<{ bot: Bot; point: { x: number; y: number } }>();
@@ -534,6 +565,51 @@ export function BotNav({
           {nodUnread && <span className="bot-dot" aria-hidden="true" style={dotColor('')} />}
         </a>
       </Tooltip>
+      <button
+        className="bot-brand"
+        aria-label="Open Nodsky"
+        title="Nodsky"
+        disabled={opening}
+        onClick={launch}
+      >
+        <NodAvatar
+          state={sky?.status === 'working' ? 'working' : 'idle'}
+          paused={sky?.status !== 'working'}
+          bleed={navBleed}
+        />
+        <span className="bot-meta">
+          <span className="bot-name">Nodsky</span>
+          <span className="bot-sub">
+            {opening
+              ? 'Opening…'
+              : sky?.status === 'working'
+                ? 'Working…'
+                : sky?.status === 'needs_you'
+                  ? 'Needs you'
+                  : 'Automate with ChatGPT'}
+          </span>
+        </span>
+        {sky && unread(sky) && <span className="bot-dot" />}
+      </button>
+      <Dialog
+        open={!!issue}
+        onOpenChange={(open) => {
+          if (!open) setIssue('');
+        }}
+      >
+        <DialogContent>
+          <DialogTitle>Open Nodsky</DialogTitle>
+          <DialogDescription>{issue}</DialogDescription>
+          <Button
+            onClick={() => {
+              setIssue('');
+              onNavigate('/settings/models');
+            }}
+          >
+            Open Models
+          </Button>
+        </DialogContent>
+      </Dialog>
       {bots.length > 0 && (
         <>
           <hr className="bot-divider" aria-hidden="true" />
@@ -1491,7 +1567,7 @@ export function BotPanel({
               <div className="panel-row">
                 <div className="panel-row-head panel-row-still">
                   <span>Model</span>
-                  <BotModel bot={bot} />
+                  {bot.nodsky ? 'ChatGPT · Codex' : <BotModel bot={bot} />}
                 </div>
               </div>
               <div className="panel-row">

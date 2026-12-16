@@ -1123,9 +1123,21 @@ export async function submitUserMessage(
             ).rows[0])
       : undefined;
     const sessionId = question?.session_id ?? session;
+    const isNodskyBot =
+      options.botId && live && burstCoalesceMs > 0
+        ? Boolean(
+            (
+              await client.query('SELECT 1 FROM bots WHERE id=$1 AND owner_id=$2 AND nodsky', [
+                options.botId,
+                ownerId,
+              ])
+            ).rowCount,
+          )
+        : false;
     const coalesce =
       live &&
       burstCoalesceMs > 0 &&
+      !isNodskyBot &&
       !question &&
       !options.questionAnswer &&
       !options.approvalAnswer &&
@@ -1552,16 +1564,24 @@ export async function reactToAssistantMessage(
 export async function workOrigin(turnId: string, client: Pool | PoolClient = pool) {
   const row = (
     await client.query<{
+      nodsky: boolean;
       kind: WorkKind;
       task: ModelSelection | null;
       schedule: ModelSelection | null;
     }>(
-      `SELECT ${workKindSql('cur')} AS kind,COALESCE(work_task.model,CASE WHEN work_schedule.model IS NULL THEN (SELECT b.model FROM bots b WHERE b.id=cur.bot_id AND b.owner_id=cur.owner_id) END) AS task,work_schedule.model AS schedule
+      `SELECT ${workKindSql('cur')} AS kind,EXISTS(SELECT 1 FROM bots b WHERE b.owner_id=cur.owner_id AND b.id=cur.bot_id AND b.nodsky) AS nodsky,COALESCE(work_task.model,CASE WHEN work_schedule.model IS NULL THEN (SELECT b.model FROM bots b WHERE b.id=cur.bot_id AND b.owner_id=cur.owner_id) END) AS task,work_schedule.model AS schedule
        FROM turns cur ${workOriginSql('cur')} WHERE cur.id=$1 AND cur.owner_id=$2`,
       [turnId, ownerId],
     )
   ).rows[0];
-  return row && { kind: row.kind, task: row.task, schedule: row.schedule };
+  return (
+    row && {
+      ...(row.nodsky ? { nodsky: true } : {}),
+      kind: row.kind,
+      task: row.task,
+      schedule: row.schedule,
+    }
+  );
 }
 
 export async function resumeTurn(
@@ -2341,9 +2361,16 @@ async function loadTurnContext(turn: any, dependencies: ThreadDependencies) {
       turn.background ? { turnId: turn.id, sessionId: turn.session_id } : undefined,
       turn.bot_id ?? null,
     ),
-    pool.query<{ id: string; uid: number; name: string; job: string; instructions: string }>(
-      'SELECT id,uid,name,job,instructions FROM bots WHERE owner_id=$1 AND archived_at IS NULL ORDER BY created_at,id',
-      [ownerId],
+    pool.query<{
+      id: string;
+      uid: number;
+      name: string;
+      job: string;
+      instructions: string;
+      nodsky: boolean;
+    }>(
+      'SELECT id,uid,name,job,instructions,nodsky FROM bots WHERE owner_id=$1 AND archived_at IS NULL AND (NOT nodsky OR id=$2) ORDER BY created_at,id',
+      [ownerId, turn.bot_id ?? null],
     ),
     pool.query<{ title: string; status: string; createdAt: Date }>(
       `SELECT COALESCE(a.title,a.action) AS title,a.status,a.created_at AS "createdAt" FROM approvals a
@@ -2414,7 +2441,7 @@ async function loadTurnContext(turn: any, dependencies: ThreadDependencies) {
       ...(learnedSkills?.length ? { learnedSkills } : {}),
       ...(connectedApps ? { connectedApps } : {}),
       ...(dependencies.localFiles ? { localFiles: true } : {}),
-      ...(dependencies.computerUse
+      ...(dependencies.computerUse && bot?.nodsky && !turn.background && turn.session_id === bot.id
         ? preference?.computer_use
           ? { computerUse: true }
           : { computerUseOff: true }
@@ -2565,8 +2592,18 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
     return withTurnLock({ turnId, signal, fenceToken }, operation);
   };
   const ensureCurrent = () => current(async () => {});
+  const isNodskyTurn = turn.bot_id
+    ? Boolean(
+        (
+          await pool.query('SELECT 1 FROM bots WHERE id=$1 AND owner_id=$2 AND nodsky', [
+            turn.bot_id,
+            ownerId,
+          ])
+        ).rowCount,
+      )
+    : false;
   const intentLine =
-    dependencies.activityLine && !turn.background && providerChannel === 'web'
+    dependencies.activityLine && !turn.background && !isNodskyTurn && providerChannel === 'web'
       ? dependencies.activityLine
       : undefined;
   const intentFailed = (error: unknown) => {

@@ -104,6 +104,7 @@ import { createDiscoveredOAuth } from '../providers/discovered/oauth.ts';
 import { createDiscoveredConnections } from './discovered-connections.ts';
 import { bundledApps } from './app-catalog.ts';
 import { createLocalFiles, isLocalFilesAction } from './local-files.ts';
+import { publicUrl } from '../providers/agent-browser/network.ts';
 import { createComputerUse, isComputerAction } from './computer-use.ts';
 import { createAdbService, isAdbAction, isAdbReadAction } from './adb.ts';
 import { MobileMcpProvider } from '../providers/adb/index.ts';
@@ -123,6 +124,10 @@ import { registerSpeechSettings } from './speech-settings.ts';
 import { createImageAnalysis } from './images.ts';
 import type { ModelBackend } from '../ports/models.ts';
 import { createModelService, endpointAddress, modelKeyCredential } from './models.ts';
+import { liveHistory } from './nodsky-trace.ts';
+import { nodskyBrain } from './nodsky-brain.ts';
+import { googleGrounding } from '../providers/google-grounding.ts';
+import { createNodskyLive } from './nodsky-live.ts';
 import { createIntegrationBrowser } from './integration-browser.ts';
 import { createIntegrationIdentityCheckpoint } from './integration-identity.ts';
 import { createFeedbackActivity, parseFeedbackActivity } from '../shared/feedback-activity.ts';
@@ -1483,6 +1488,7 @@ async function initializeApplication(
     offerThemes: (id) => {
       void admission.run(() => botThemes.offer(id));
     },
+    nodskyModel: adapters.models?.nodskyModel,
     nodModel: () => adapters.models?.view().selection ?? null,
     clearBrowser: (id) => adapters.computer.clear(id),
     removeSchedule: (id) => personal.removeSchedule(id),
@@ -1494,7 +1500,11 @@ async function initializeApplication(
       if (thread.rows[0]) await workspace.retireBot?.(thread.rows[0].id, bot);
     },
     ...(adapters.models
-      ? { validateModel: (choice: ModelSelection) => adapters.models!.validateChoice(choice) }
+      ? {
+          validateModel: (choice: ModelSelection) => adapters.models!.validateChoice(choice),
+          validateNodskyModel: (choice: ModelSelection) =>
+            adapters.models!.validateNodskyChoice(choice),
+        }
       : {}),
   });
   async function describeModelChoice(input: Record<string, unknown>) {
@@ -1635,7 +1645,18 @@ async function initializeApplication(
   let payments!: Awaited<ReturnType<typeof createPayments>>;
   const previews = adapters.linkPreviews;
   const icon = previews ? cachedIcons((origin) => previews.icon(origin)) : undefined;
-  const computerUse = createComputerUse(pool, ownerId, { desktop: adapters.desktop });
+  const computerUse = createComputerUse(pool, ownerId, { desktop: adapters.desktop, publicUrl });
+  const nodskyLive = createNodskyLive({
+    ground: googleGrounding(),
+    history: adapters.desktop ? liveHistory(dataRoot, ownerId) : undefined,
+    brain: adapters.desktop ? nodskyBrain(dataRoot, ownerId) : undefined,
+    pool,
+    ownerId,
+    desktop: adapters.desktop,
+    publicUrl: async (value) => (await publicUrl(value)).url.href,
+    hasGoogleConnection: () => Boolean(adapters.models?.hasGoogleConnection()),
+    googleApiKey: () => adapters.models?.googleApiKey() ?? Promise.resolve(undefined),
+  });
   const adbService = createAdbService({
     adb: new MobileMcpProvider(process.env.NOD_MOBILE_MCP_PATH || undefined, {
       autoScrcpy: process.env.NOD_ADB_AUTO_SCRCPY !== 'false',
@@ -2623,6 +2644,7 @@ async function initializeApplication(
               runtime
                 .runTurn({
                   ...context,
+                  ...(origin?.nodsky ? { nodsky: true } : {}),
                   ...(modelChosen ? { modelChosen } : {}),
                   ...(delegateModel ? { delegateModel } : {}),
                   runtimeHost: desktopMode ? 'desktop' : 'server',
@@ -2873,8 +2895,9 @@ async function initializeApplication(
             const team = {
               bots: await (async () => {
                 const [owned, live] = await Promise.all([bots.work(), activity.current()]);
-                return (await bots.list()).map(
-                  ({ avatar: _avatar, latestReply: _latest, lastMessage: _last, ...bot }) => {
+                return (await bots.list())
+                  .filter((bot) => !bot.nodsky)
+                  .map(({ avatar: _avatar, latestReply: _latest, lastMessage: _last, ...bot }) => {
                     const now = live.find((item) => item.botId === bot.id && !item.background);
                     return {
                       ...bot,
@@ -2882,8 +2905,7 @@ async function initializeApplication(
                       note: `team/${bot.id}.md`,
                       ...owned(bot.id),
                     };
-                  },
-                );
+                  });
               })(),
               models: (view?.connections ?? [])
                 .filter((connection) => connection.status === 'connected')
@@ -3065,6 +3087,34 @@ async function initializeApplication(
           if (!computerUse.needsCheck(action, prepared)) {
             await options.admit?.(false, action !== 'COMPUTER_FOCUS');
             return computerUse.execute(turn, action, prepared, options.signal);
+          }
+          const mode = computerUse.reviewMode(action, prepared);
+          if (mode === 'none') {
+            await options.admit?.(false);
+            const result = await computerUse.execute(turn, action, prepared, options.signal);
+            await ledger.action(
+              turn.turnId,
+              action,
+              { kind: 'approved' },
+              actionTarget(action, prepared),
+            );
+            return result;
+          }
+          const local = await computerUse.reviewLocal(action, prepared, options.signal);
+          if (local === 'allowed') {
+            await options.admit?.(false);
+            const result = await computerUse.execute(turn, action, prepared, options.signal);
+            await ledger.action(
+              turn.turnId,
+              action,
+              { kind: 'approved' },
+              actionTarget(action, prepared),
+            );
+            return result;
+          }
+          if (local === 'denied') {
+            await options.admit?.(false);
+            throw Object.assign(new Error('Cancelled by owner.'), { notRun: true });
           }
           const verdict = await trust.check(
             turn,
@@ -3414,6 +3464,7 @@ async function initializeApplication(
   integrations.registerRoutes(app);
   localFiles.registerRoutes(app);
   computerUse.registerRoutes(app);
+  nodskyLive.registerRoutes(app);
   adbService.registerRoutes(app);
   personal.registerRoutes(app);
   scheduleIdeas.registerRoutes(app);
@@ -3640,6 +3691,7 @@ async function initializeApplication(
     const failures: unknown[] = [];
     for (const close of [
       () => adapters.integrationBrowser?.close(),
+      () => nodskyLive.close(),
       () => adapters.localSpeech?.close(),
       () => channels?.close(),
       () => activity.close(),

@@ -81,6 +81,7 @@ export const modelSelectionInput = z
     connectionId: z.uuid(),
     modelId: z.string().min(1).max(200),
     effort: z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']),
+    serviceTier: z.literal('priority').optional(),
   })
   .strict();
 class ConnectionError extends ModelRequestError {
@@ -123,6 +124,7 @@ export const modelRouteInput = z.union([modelSelectionInput, z.literal('light'),
 export const modelBackupsInput = z.array(modelSelectionInput).max(3);
 
 export interface WorkOrigin {
+  nodsky?: boolean;
   kind: WorkKind;
   task?: ModelSelection | null;
   schedule?: ModelSelection | null;
@@ -1383,7 +1385,8 @@ export function createModelService(options: {
         };
         return (
           paused(work) &&
-          (!usable(work) ||
+          (origin.nodsky ||
+            !usable(work) ||
             usableBackups(work.connectionId, work.modelId).every(({ item }) => paused(item)))
         );
       } catch {
@@ -1458,7 +1461,96 @@ export function createModelService(options: {
       textChoice(rows, choice);
       return choice;
     },
+    validateNodskyChoice(value: ModelSelection) {
+      const choice = modelSelectionInput.parse(value);
+      const { definition } = textChoice(rows, choice);
+      if (!definition.choice.images)
+        throw Object.assign(
+          new ConnectionError('Nodsky needs a model that accepts images. Choose a vision model.'),
+          { statusCode: 400 },
+        );
+      return choice;
+    },
+    nodskyModel(preferred?: ModelSelection | null): ModelSelection {
+      if (preferred) {
+        const chosenRow = rows.find(
+          (item) => item.id === preferred.connectionId && item.status === 'connected',
+        );
+        const chosenModel = chosenRow?.models.find(
+          ({ choice }) =>
+            choice.id === preferred.modelId &&
+            !choice.audio &&
+            choice.images &&
+            choice.efforts.length,
+        );
+        if (chosenRow && chosenModel) {
+          const choice = chosenModel.choice;
+          return {
+            connectionId: chosenRow.id,
+            modelId: choice.id,
+            effort: choice.efforts.includes(preferred.effort)
+              ? preferred.effort
+              : choice.efforts.includes('low')
+                ? 'low'
+                : lightestEffort(choice.efforts),
+            ...(preferred.serviceTier === 'priority' && chosenRow.provider === 'openai'
+              ? { serviceTier: 'priority' as const }
+              : {}),
+          };
+        }
+      }
+      const row = rows.find(
+        (item) =>
+          item.provider === 'openai' &&
+          item.method === 'subscription' &&
+          item.status === 'connected',
+      );
+      const available = row?.models.filter(
+        ({ choice }) => !choice.audio && choice.images && choice.efforts.length,
+      );
+      const model =
+        available?.find(({ choice }) => choice.id === 'gpt-6.3-astra') ??
+        available?.find(({ choice }) => choice.id === 'gpt-6.2-sol') ??
+        available?.find(({ choice }) => choice.id === agentModels.openai) ??
+        available?.[0];
+      if (!row || !model)
+        throw Object.assign(
+          new ConnectionError(
+            row
+              ? 'Nodsky needs a ChatGPT model that accepts images. Refresh the model list in Models.'
+              : 'Connect ChatGPT in Models to use Nodsky. Choose Sign in with ChatGPT.',
+          ),
+          { statusCode: 409 },
+        );
+      const choice = model.choice;
+      return {
+        connectionId: row.id,
+        modelId: choice.id,
+        effort: choice.efforts.includes('low') ? 'low' : lightestEffort(choice.efforts),
+      };
+    },
+    hasGoogleConnection(): boolean {
+      return rows.some(
+        (item) =>
+          item.provider === 'google' && item.method === 'api_key' && item.status === 'connected',
+      );
+    },
+    async googleApiKey(): Promise<string | undefined> {
+      const row = rows.find(
+        (item) =>
+          item.provider === 'google' && item.method === 'api_key' && item.status === 'connected',
+      );
+      if (!row) return undefined;
+      const value = await read(row.id);
+      if (value?.type !== 'api_key' || !value.key.trim()) return undefined;
+      remember(value);
+      return value.key.trim();
+    },
     workModel(origin: WorkOrigin): WorkModel {
+      if (origin.nodsky) {
+        const selection = { ...service.nodskyModel(origin.task), nodsky: true };
+        return { selection, follows: 'task' };
+      }
       const work = routeModel(
         { connections: rows, selection, routes, light: lightModel() },
         origin.kind,
@@ -1483,6 +1575,8 @@ export function createModelService(options: {
       choice: ModelSelection | null = selection,
       auxiliary = false,
     ): Promise<ModelAccess[]> {
+      if (choice && 'nodsky' in choice && choice.nodsky)
+        return [await service.resolve(false, service.nodskyModel(choice))];
       const primary = await service.resolve(auxiliary, choice);
       return [
         primary,
@@ -1860,6 +1954,9 @@ export function createModelService(options: {
         method: row.method,
         definition,
         effort: auxiliary ? auxiliaryEffort(definition.choice.efforts) : selected.effort,
+        ...(!auxiliary && row.provider === 'openai' && selected.serviceTier === 'priority'
+          ? { serviceTier: 'priority' as const }
+          : {}),
         ...(companion
           ? {
               textModel: {

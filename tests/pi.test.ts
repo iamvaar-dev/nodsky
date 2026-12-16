@@ -2689,6 +2689,102 @@ async function filesUnder(directory: string): Promise<string[]> {
   return found;
 }
 
+test('Nodsky advances real Pi one tool round at a time and restores the previous request for follow-ups', async () => {
+  const f = await fixture();
+  const { createNodskyLoop } = await import('../src/runtime/nodsky.ts');
+  const backend = createPiModelBackend({
+    fetch: async () => {
+      throw new Error('Offline fixture');
+    },
+  });
+  const definition = (await backend.catalog('openai', 'subscription')).find(
+    (item) => item.choice.images && !item.choice.audio && item.choice.efforts.includes('low'),
+  )!;
+  const history: string[] = [];
+  let actions = 0;
+  const agent = createPiAgent({
+    provider: 'openai',
+    sessionRoot: f.directory,
+    resolve: async () => ({
+      provider: 'openai',
+      method: 'subscription',
+      definition,
+      effort: 'low',
+      read: async () => chatgptFixtureCredential(),
+    }),
+    createSession: async (options) => {
+      const result = await createAgentSession(options);
+      result.session.agent.streamFunction = (model, context) => {
+        const index = history.push(JSON.stringify(context.messages));
+        const reason = index === 1 ? 'toolUse' : 'stop';
+        const message = {
+          ...fauxAssistantMessage(
+            index === 1
+              ? [
+                  {
+                    type: 'toolCall',
+                    name: 'browse',
+                    id: 'fixture-observe',
+                    arguments: { action: 'snapshot' },
+                  },
+                ]
+              : 'Done.',
+            { stopReason: reason },
+          ),
+          provider: model.provider,
+          api: model.api,
+          model: model.id,
+        };
+        const stream = createAssistantMessageEventStream();
+        stream.push({ type: 'start', partial: message });
+        stream.push({ type: 'done', reason, message });
+        return stream;
+      };
+      return result;
+    },
+  });
+  try {
+    for (const text of ['Synthetic first request', 'Synthetic follow-up']) {
+      const loop = createNodskyLoop(
+        [
+          {
+            name: 'browser',
+            description: 'Synthetic page',
+            parameters: {},
+            execute: async () => {
+              actions++;
+              return { content: [{ type: 'text', text: 'Synthetic observation' }] };
+            },
+          },
+        ],
+        () => {},
+        async () => false,
+      );
+      const session = await agent.open({
+        ...fakeExecution(f.threadId),
+        ...sandbox,
+        restricted: true,
+        newRequest: true,
+        systemPrompt: 'Synthetic operator',
+        tools: loop.tools,
+        yieldRound: loop.yieldRound,
+        shouldStop: () => false,
+        onEvent() {},
+      });
+      await loop.run(session, text, [], async () => {});
+      await session.dispose();
+    }
+    assert.equal(actions, 1);
+    assert.equal(history.length, 3);
+    assert.match(history[1], /Synthetic observation/);
+    assert.match(history[2], /Synthetic first request/);
+    assert.match(history[2], /Synthetic follow-up/);
+  } finally {
+    await agent.dispose();
+    await f.close();
+  }
+});
+
 test('real Pi saves its user message and tool call before a side effect and records the result', async () => {
   const f = await fixture();
   const sessionRoot = join(f.directory, 'sessions');
@@ -10055,6 +10151,7 @@ test('ChatGPT discovery preserves account visibility and reasoning controls thro
             assert.equal(body.model, definition.choice.id);
             assert.equal(body.reasoning.effort, reasoning);
             assert.notEqual(body.reasoning.effort, 'none');
+            assert.equal(body.service_tier, undefined);
             return Response.json({ error: { message: 'Synthetic refusal' } }, { status: 400 });
           },
         },
@@ -10064,6 +10161,29 @@ test('ChatGPT discovery preserves account visibility and reasoning controls thro
       assert.match(result.errorMessage!, /Synthetic refusal/);
     }
   }
+  const fastDef = definitions[0]!;
+  let sawPriority = '';
+  const { runtime: fastRuntime, model: fastModel } = await createPiModelRuntime({
+    provider: 'openai',
+    method: 'subscription',
+    definition: fastDef,
+    effort: 'low',
+    serviceTier: 'priority',
+    read: async () => credential,
+  });
+  await fastRuntime.completeSimple(
+    fastModel,
+    { messages: [{ role: 'user', content: 'Synthetic fast request.', timestamp: 1 }] },
+    {
+      reasoning: 'low',
+      fetch: async (_input, init) => {
+        const body = JSON.parse(String(init?.body));
+        sawPriority = String(body.service_tier ?? '');
+        return Response.json({ error: { message: 'Synthetic refusal' } }, { status: 400 });
+      },
+    },
+  );
+  assert.equal(sawPriority, 'priority');
   hidden = true;
   assert.deepEqual(
     (await backend.catalog('openai', 'subscription', credential))

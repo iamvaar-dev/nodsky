@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { KeepOutList } from './keep-out-list';
-import { Button, Notice, Switch } from './ui';
+import { Button, Input, Notice, Switch } from './ui';
 import { api, errorMessage, post } from '../lib/api';
 import { usePageData } from '../hooks/use-page-data';
 
@@ -21,16 +21,17 @@ const path = '/api/computer-use';
 const permissionText = {
   accessibility: {
     label: 'Accessibility',
-    hint: 'Lets Nod read app windows and press their controls.',
+    hint: 'Lets Nodsky read app windows and press their controls.',
   },
   screen: {
     label: 'Screen Recording',
-    hint: 'Lets Nod take a picture of one app window when its controls aren’t enough.',
+    hint: 'Lets Nodsky take a picture of one app window when its controls aren’t enough.',
   },
 } as const;
 
 export function ComputerUseSettings() {
   const { data, error: loadError, update, refresh } = usePageData<Status>(path);
+  const [appId, setAppId] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   if (!data)
@@ -63,7 +64,7 @@ export function ComputerUseSettings() {
   }
 
   const mac = data.platform === 'darwin';
-  const label = mac ? 'Let Nod use apps on this Mac' : 'Let Nod use apps on this computer';
+  const label = mac ? 'Let Nodsky use apps on this Mac' : 'Let Nodsky use apps on this computer';
   const fileManager = mac
     ? 'Finder'
     : data.platform === 'win32'
@@ -90,10 +91,10 @@ export function ComputerUseSettings() {
           />
         </div>
         <p className="field-hint">
-          Experimental. Nod opens an app only when your request names it or needs it, and asks
-          before a step that sends, saves over, deletes or buys anything. Browsers and code editors
-          stay view-only; known terminals, system settings, {fileManager} and password managers are
-          never used. To keep Nod out of any other app, tell Nod.
+          Only Nodsky can control native apps. It opens an app only when your request names it or
+          needs it, and asks before a step that sends, saves over, deletes or buys anything.
+          Browsers and code editors stay view-only; known terminals, system settings, {fileManager}{' '}
+          and password managers are never used. Ordinary Nod chats cannot control native apps.
         </p>
       </section>
       {data.enabled && data.platform === 'linux' && !data.permissions.ready && (
@@ -139,13 +140,45 @@ export function ComputerUseSettings() {
             </p>
           </section>
         ))}
+      {data.enabled && (
+        <form
+          className="account-preference-row"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const bundle = appId.trim();
+            if (bundle && !busy)
+              void save(async () => {
+                const result = await post<Status>(path + '/keep-out', { bundle });
+                setAppId('');
+                return result;
+              });
+          }}
+        >
+          <Input
+            aria-label="App to keep out"
+            placeholder={
+              mac
+                ? 'Bundle ID, e.g. com.apple.mail'
+                : data.platform === 'win32'
+                  ? 'Program, e.g. notepad.exe'
+                  : 'Desktop ID, e.g. org.gnome.TextEditor'
+            }
+            value={appId}
+            onChange={(event) => setAppId(event.target.value)}
+            disabled={busy}
+          />
+          <Button type="submit" size="sm" variant="secondary" disabled={busy || !appId.trim()}>
+            Keep out
+          </Button>
+        </form>
+      )}
       {data.keptOut.length > 0 && (
         <section className="account-region">
           <KeepOutList
             title="Kept out of computer use"
-            hint="Nod never uses these apps. Tell Nod to add one; only you can remove it here."
+            hint="Nodsky cannot use these apps. Only you can remove them here."
             items={data.keptOut}
-            removeLabel={(bundle) => `Let Nod use ${bundle} again`}
+            removeLabel={(bundle) => `Let Nodsky use ${bundle} again`}
             disabled={busy}
             onRemove={(bundle) =>
               void save(() =>

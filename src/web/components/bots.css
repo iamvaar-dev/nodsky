@@ -2326,3 +2326,23 @@ button.work-empty {
   color: var(--muted-foreground);
   font-size: 14px;
 }
+.sky-exit button {
+  -webkit-app-region: no-drag;
+  border-radius: 24px;
+  height: 44px;
+}
+.bot-chat-route[data-sky] .chat-top.sky-exit {
+  justify-content: flex-start;
+  position: relative;
+  inset: auto;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  pointer-events: auto;
+}
+.sky-exit [role='status'] {
+  font-size: 12px;
+  color: var(--muted-foreground);
+  margin-right: auto;
+}

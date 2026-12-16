@@ -1,3 +1,4 @@
+import { Nodsky } from './nodsky';
 import { Tooltip } from '../components/tooltip';
 import { ResetChat } from '../components/reset-chat';
 import {
@@ -3018,6 +3019,17 @@ export function Chat({
       chat?.name,
     ],
   );
+  useEffect(() => {
+    if (!chat?.nodsky || (!working && chat.status !== 'working') || !visible) return;
+    const interrupt = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.repeat && !document.querySelector('[role="dialog"]')) {
+        event.preventDefault();
+        void stop();
+      }
+    };
+    window.addEventListener('keydown', interrupt);
+    return () => window.removeEventListener('keydown', interrupt);
+  }, [chat?.nodsky, chat?.status, working, visible, stopping]);
   async function stop() {
     if (stopping) return;
     const captureAnalytics = analyticsForCurrentSession();
@@ -3028,6 +3040,7 @@ export function Chat({
       await post('/api/thread/stop', chat ? { botId: chat.id } : undefined);
       captureAnalytics('chat_stop_requested');
       await refresh();
+      return threadRef.current === stoppedThread;
     } catch (cause) {
       if (threadRef.current === stoppedThread) setError(errorMessage(cause));
       captureAnalytics('ui_error', { area: 'chat', action: 'stop' });
@@ -3035,6 +3048,28 @@ export function Chat({
       if (threadRef.current === stoppedThread) setStopping(false);
     }
   }
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const needsReview =
+    chat?.status === 'needs_you' ||
+    chat?.status === 'failed' ||
+    !!state.verificationRequests?.length ||
+    !!replyTo ||
+    !!visibleMessages.at(-1)?.presentation;
+  if (chat?.nodsky && !needsReview && !historyOpen)
+    return (
+      <Nodsky
+        id={chat.id}
+        model={chat.model}
+        messages={visibleMessages}
+        working={working || chat.status === 'working'}
+        stopping={stopping}
+        ready={connected && !welcoming && !sending && !recovering && state.configuration.llmReady}
+        error={error}
+        send={(text) => send(text, [], null)}
+        stop={stop}
+        review={() => setHistoryOpen(true)}
+      />
+    );
   const chatActions = (
     <>
       <ChatTools
@@ -3100,7 +3135,12 @@ export function Chat({
           )
         }
       >
-        {toolbarActions || desktopSettingsAvailable() ? (
+        {chat?.nodsky && historyOpen && !needsReview && (
+          <Button variant="ghost" onClick={() => setHistoryOpen(false)}>
+            Return to commands
+          </Button>
+        )}
+        {chat?.nodsky || toolbarActions || desktopSettingsAvailable() ? (
           <>
             <h1 className="sr-only">Chat</h1>
             {toolbarActions && createPortal(chatActions, toolbarActions)}
@@ -3446,7 +3486,9 @@ export function Chat({
               key={`${ownerId}.${threadId}.${chat?.id ?? ''}`}
               active={visible}
               name={chat?.name ?? 'Nod'}
-              placeholder={chat ? `Message ${chat.name}` : undefined}
+              placeholder={
+                chat?.nodsky ? 'What should I automate?' : chat ? `Message ${chat.name}` : undefined
+              }
               ref={composer}
               draftKey={`nod.chat-draft.${ownerId}.${threadId}${chat ? `.${chat.id}` : ''}`}
               privateReply={Boolean(state.verificationRequests?.length)}

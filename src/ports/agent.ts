@@ -78,6 +78,7 @@ export interface ConnectedMcpServer {
 }
 
 export interface RuntimeContext {
+  nodsky?: boolean;
   proactivity?: {
     instructions: string;
     issues: Array<
@@ -403,12 +404,14 @@ export interface AgentSessionOptions extends ExecutionScope {
   ): Promise<AgentToolResult>;
   onEvent(event: AgentEvent): void;
   shouldStop(results?: AgentToolOutcome[]): boolean;
+  yieldRound?(): void;
   readAudio?(audio: AgentAudio, signal: AbortSignal): Promise<Uint8Array>;
   nextMessages?(step?: {
     ending: boolean;
   }): Promise<Array<{ text: string; images: AgentImage[]; audio?: AgentAudioInput }>>;
 }
 export interface AgentSession {
+  nextRound?(): Promise<void>;
   resumed: boolean;
   readsImages?: boolean;
   readsAudio?: boolean;

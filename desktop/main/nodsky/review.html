@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+    />
+    <title>Nodsky review</title>
+    <style>
+      body {
+        margin: 0;
+        padding: 16px;
+        background: #14171f;
+        color: #f3f5f8;
+        font:
+          13px/1.4 -apple-system,
+          BlinkMacSystemFont,
+          system-ui,
+          sans-serif;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        box-sizing: border-box;
+        height: 100vh;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+      }
+      header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-weight: 600;
+      }
+      #title {
+        color: #9ba5b7;
+        font-weight: 500;
+        font-size: 12px;
+      }
+      main {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        min-height: 0;
+      }
+      #details {
+        color: #cdd5e3;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #preview-wrap {
+        position: relative;
+        width: fit-content;
+        max-width: 100%;
+        border-radius: 8px;
+        overflow: hidden;
+        border: 1px solid rgba(255, 255, 255, 0.18);
+      }
+      #preview {
+        display: block;
+        max-width: 100%;
+        max-height: 112px;
+      }
+      #marker {
+        position: absolute;
+        width: 16px;
+        height: 16px;
+        border: 2px solid #ff5c8a;
+        border-radius: 999px;
+        transform: translate(-50%, -50%);
+        box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.8);
+        pointer-events: none;
+      }
+      p {
+        margin: 0;
+        font-size: 12px;
+        color: #9ba5b7;
+      }
+      footer {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 8px;
+      }
+      kbd {
+        font:
+          11px/1 ui-monospace,
+          monospace;
+        color: #9ba5b7;
+        margin-right: auto;
+      }
+      button {
+        font:
+          500 13px/1 -apple-system,
+          BlinkMacSystemFont,
+          system-ui,
+          sans-serif;
+        border: 0;
+        border-radius: 8px;
+        padding: 8px 14px;
+        cursor: pointer;
+      }
+      #cancel {
+        background: rgba(255, 255, 255, 0.12);
+        color: #f3f5f8;
+      }
+      #allow {
+        background: #ff91ac;
+        color: #1a1a1a;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <span>Nodsky</span>
+      <span id="title">Review this action</span>
+    </header>
+    <main>
+      <b id="action"></b>
+      <div id="details" dir="auto"></div>
+      <div id="preview-wrap" hidden>
+        <span id="marker" hidden></span>
+      </div>
+    </main>
+    <p id="note">Check the target app before continuing. Esc cancels.</p>
+    <footer>
+      <kbd id="shortcut"></kbd>
+      <button id="cancel" type="button">Cancel</button>
+      <button id="allow" type="button">Allow once</button>
+    </footer>
+    <script>
+      const api = window.nodskyReview;
+      api.onProposal((data) => {
+        document.getElementById('action').textContent = data.action || '';
+        document.getElementById('details').textContent = data.details || '';
+        const wrap = document.getElementById('preview-wrap');
+        const marker = document.getElementById('marker');
+        const existing = document.getElementById('preview');
+        if (existing) existing.remove();
+        if (data.picture) {
+          const img = document.createElement('img');
+          img.id = 'preview';
+          img.alt = 'Target region preview';
+          wrap.insertBefore(img, marker);
+          img.src = data.picture;
+          wrap.hidden = false;
+          if (data.marker && img.naturalWidth) {
+            marker.style.left = `${(data.marker.x / img.naturalWidth) * 100}%`;
+            marker.style.top = `${(data.marker.y / img.naturalHeight) * 100}%`;
+            marker.hidden = false;
+          } else if (data.marker) {
+            img.onload = () => {
+              marker.style.left = `${(data.marker.x / img.naturalWidth) * 100}%`;
+              marker.style.top = `${(data.marker.y / img.naturalHeight) * 100}%`;
+              marker.hidden = false;
+            };
+          } else marker.hidden = true;
+        } else {
+          wrap.hidden = true;
+          marker.hidden = true;
+        }
+        requestAnimationFrame(() => api.painted());
+      });
+      api.onBinding((text) => {
+        document.getElementById('shortcut').textContent = text || '';
+      });
+      document.getElementById('cancel').addEventListener('click', () => api.answer(false));
+      document.getElementById('allow').addEventListener('click', () => api.answer(true));
+    </script>
+  </body>
+</html>

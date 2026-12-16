@@ -110,7 +110,15 @@ export interface ModelSelection {
   connectionId: string;
   modelId: string;
   effort: ModelEffort;
+  serviceTier?: 'priority';
 }
+
+export const nodskyGeminiLiveModels = [
+  { id: 'gemini-4-live', name: 'Gemini 4 Live' },
+  { id: 'gemini-3.8-live', name: 'Gemini 3.8 Live' },
+] as const;
+
+export type NodskyGeminiLiveModelId = (typeof nodskyGeminiLiveModels)[number]['id'];
 
 export type ModelLane = 'schedule';
 export type ModelRoute = ModelSelection | 'light';

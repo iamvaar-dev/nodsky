@@ -1,3 +1,4 @@
+import { skyBridge } from './lib/desktop';
 import { plainText } from './lib/markdown';
 import {
   lazy,
@@ -181,6 +182,13 @@ function Workspace({
     readChatCursors(ownerId),
   );
   const bots = state?.bots ?? [];
+  const workingSky = bots.find((bot) => bot.nodsky && bot.status === 'working')?.id ?? null;
+  useEffect(() => {
+    if (!state) return;
+    void skyBridge()
+      ?.watchSky?.(workingSky)
+      .catch(() => {});
+  }, [!!state, workingSky]);
   const openBot = bots.find((bot) => bot.id === openBotId);
   const inSettings = path.startsWith('/settings') || path === '/usage' || path === '/vault';
   const chatTone = openBot ? parseClayAvatar(openBot.avatar)?.color : undefined;
@@ -308,28 +316,30 @@ function Workspace({
         <a href="#workspace" className="skip-link">
           Skip to content
         </a>
-        <Sidebar
-          nav={
-            <BotNav
-              bots={bots}
-              activity={state?.activity}
-              activeId={openBotId}
-              mainActive={path === '/'}
-              nodLine={nodLine}
-              nodWorking={nodWorking}
-              nodUnread={path !== '/' && (unread.count > 0 || unread.pending)}
-              path={path}
-              settingsActive={inSettings}
-              unread={(bot) => chatUnread(bot, chatCursors)}
-              onNavigate={navigate}
-              onSettings={() => navigate(lastSettings.current)}
-              rail={panelHidden}
-            />
-          }
-          panelHidden={panelHidden}
-          onToggle={toggleSidebar}
-          onNavigate={navigate}
-        />
+        {!openBot?.nodsky && (
+          <Sidebar
+            nav={
+              <BotNav
+                bots={bots}
+                activity={state?.activity}
+                activeId={openBotId}
+                mainActive={path === '/'}
+                nodLine={nodLine}
+                nodWorking={nodWorking}
+                nodUnread={path !== '/' && (unread.count > 0 || unread.pending)}
+                path={path}
+                settingsActive={inSettings}
+                unread={(bot) => chatUnread(bot, chatCursors)}
+                onNavigate={navigate}
+                onSettings={() => navigate(lastSettings.current)}
+                rail={panelHidden}
+              />
+            }
+            panelHidden={panelHidden}
+            onToggle={toggleSidebar}
+            onNavigate={navigate}
+          />
+        )}
         <ChatBots.Provider value={bots}>
           <div className="workspace-frame">
             <div className="workspace-body">
@@ -339,7 +349,7 @@ function Workspace({
                 tabIndex={-1}
               >
                 {inSettings && <SettingsNav path={path} account={account} onNavigate={navigate} />}
-                {!inSettings && <PageHeader path={path} />}
+                {!inSettings && !openBot?.nodsky && <PageHeader path={path} />}
                 <div className="chat-route chat-surface" hidden={path !== '/'}>
                   {state && <ChatTop toolsRef={setMainTools} />}
                   {state ? (
@@ -981,7 +991,10 @@ export function App({ sessionState }: { sessionState: ReturnType<typeof useSessi
   }, [sessionReady]);
   return (
     <>
-      {desktopSettingsAvailable() && <div className="desktop-titlebar" aria-hidden="true" />}
+      {desktopSettingsAvailable() &&
+        !(
+          typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('nodsky')
+        ) && <div className="desktop-titlebar" aria-hidden="true" />}
       {updating ? (
         <SetupProgress title="Updating Nod…" description="Nod reopens when it’s done." />
       ) : /^\/privacy\/?$/.test(path) ? (

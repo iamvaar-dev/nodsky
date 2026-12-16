@@ -1,3 +1,4 @@
+import { nodskyPrompt, createNodskyLoop } from './nodsky.ts';
 import type { FlightSearch } from '../ports/flights.ts';
 import { presentationInputSchema, type Presentation } from '../shared/presentation.ts';
 import { proactiveUpdateSchema, sourceReadSchema } from '../shared/proactivity.ts';
@@ -468,7 +469,8 @@ export function createAgentRuntime(dependencies: {
     activeTurns.set(context.turnId, { abort, done });
     signal.addEventListener('abort', abort, { once: true });
 
-    const coordinator = !context.taskContext && !context.background && !context.proactivity;
+    const sky = context.nodsky;
+    const coordinator = !sky && !context.taskContext && !context.background && !context.proactivity;
     let taskResult = '';
     let finalText = '';
     let scheduleObserved = false;
@@ -1019,7 +1021,7 @@ export function createAgentRuntime(dependencies: {
         completed = screened = true;
         return { status };
       }
-      if (dependencies.prepareMemory && !overBudget() && !context.spendingLimitReached) {
+      if (!sky && dependencies.prepareMemory && !overBudget() && !context.spendingLimitReached) {
         context.memoryBrief = await untilAborted(
           dependencies.prepareMemory(
             context,
@@ -1105,7 +1107,7 @@ export function createAgentRuntime(dependencies: {
       const bind = (turn: Turn, take: () => Promise<unknown>): AgentTool[] =>
         [
           ...nodTools(turn, skills, dependencies.documentation, dependencies.flights),
-          ...(context.proactivity ? [] : connectedTools(turn)),
+          ...(sky || context.proactivity ? [] : connectedTools(turn)),
         ]
           .filter(
             (tool) =>
@@ -1229,27 +1231,30 @@ export function createAgentRuntime(dependencies: {
               },
             };
           });
-      const system =
-        context.proactivity?.instructions ??
-        systemPrompt(
-          workspace,
-          dependencies.skills,
-          context.taskContext,
-          context.background,
-          false,
-        );
-      const compactInstructions = {
-        systemPrompt:
-          context.proactivity?.instructions ??
+      const system = sky
+        ? nodskyPrompt
+        : (context.proactivity?.instructions ??
           systemPrompt(
             workspace,
             dependencies.skills,
             context.taskContext,
             context.background,
-            true,
-          ),
-        ownerContext: compactOwnerContext(context),
-      };
+            false,
+          ));
+      const compactInstructions = sky
+        ? { systemPrompt: nodskyPrompt, ownerContext: '' }
+        : {
+            systemPrompt:
+              context.proactivity?.instructions ??
+              systemPrompt(
+                workspace,
+                dependencies.skills,
+                context.taskContext,
+                context.background,
+                true,
+              ),
+            ownerContext: compactOwnerContext(context),
+          };
       const ownerGate = () =>
         admissions.getStore()?.admit ??
         (async (asks: boolean) => {
@@ -1611,7 +1616,8 @@ export function createAgentRuntime(dependencies: {
         );
         return files.length ? { files, fallback } : undefined;
       };
-      await context.emit('agent_start', 'Main agent', { execution });
+      const operator = sky ? createNodskyLoop(tools, assertActive, unread) : undefined;
+      await context.emit('agent_start', sky ? 'Nodsky' : 'Main agent', { execution });
       let compactedDuringTurn = false;
       const opening = agent.open({
         ...execution,
@@ -1621,16 +1627,17 @@ export function createAgentRuntime(dependencies: {
           : {}),
         automatic: Boolean(context.automatic),
         contextRestart: context.contextRestart,
-        ...(context.proactivity ? { restricted: true } : {}),
+        ...(sky || context.proactivity ? { restricted: true } : {}),
         newRequest: !context.resumed,
         ...(context.scheduleCache ? { scheduleCache: context.scheduleCache } : {}),
         ...(sessionId === threadId && !context.proactivity && dependencies.keepWarm
           ? { keepWarm: () => dependencies.keepWarm!(threadId) }
           : {}),
         systemPrompt: system,
-        ownerContext: ownerContext(context),
+        ownerContext: sky ? '' : ownerContext(context),
         compactInstructions,
-        tools,
+        tools: operator?.tools ?? tools,
+        ...(operator ? { yieldRound: operator.yieldRound } : {}),
         workspace,
         ...(context.readAudio ? { readAudio: context.readAudio } : {}),
         timeZone: context.timeZone,
@@ -1663,7 +1670,9 @@ export function createAgentRuntime(dependencies: {
                 message.text,
                 budget,
               );
-              const fallback = instruct(steeredInstruction(message, omitted, analysis, batch));
+              const fallback = sky
+                ? instruct(message.text)
+                : instruct(steeredInstruction(message, omitted, analysis, batch));
               const audio = nativeAudio(message.attachments, fallback);
               messages.push({
                 text: audio
@@ -1846,10 +1855,11 @@ export function createAgentRuntime(dependencies: {
               analysis,
             )
           : undefined;
-      const fallback =
-        observer?.text ??
-        scheduled?.text ??
-        instruct(firstInstruction(requestContext, resumed && !compact, omitted, analysis));
+      const fallback = sky
+        ? instruct(context.prompt)
+        : (observer?.text ??
+          scheduled?.text ??
+          instruct(firstInstruction(requestContext, resumed && !compact, omitted, analysis)));
       const audio = nativeAudio(context.attachments, fallback);
       const nativeContext = audio
         ? {
@@ -1887,15 +1897,18 @@ export function createAgentRuntime(dependencies: {
           waitingReplyTo = undefined;
         }
       };
-      await session!.prompt(
-        audio
-          ? instruct(firstInstruction(nativeContext, resumed && !compact, omitted, analysis))
-          : fallback,
-        images,
-        audio,
-        audio ? undefined : (observer?.stable ?? scheduled?.stable),
-      );
-      await settlePrompt();
+      if (operator) await operator.run(session, fallback, images, settlePrompt);
+      else {
+        await session!.prompt(
+          audio
+            ? instruct(firstInstruction(nativeContext, resumed && !compact, omitted, analysis))
+            : fallback,
+          images,
+          audio,
+          audio ? undefined : (observer?.stable ?? scheduled?.stable),
+        );
+        await settlePrompt();
+      }
       if (
         context.scheduledRun &&
         !context.proactivity &&

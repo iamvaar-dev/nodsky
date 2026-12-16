@@ -1,7 +1,9 @@
+import { returnToChat } from '../lib/navigation';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AppState, Artifact, Message, MessageHistoryPage } from '../../shared/contracts';
 import { api, errorMessage } from '../lib/api';
 import { Button, Notice } from '../components/ui';
+import { NodAvatar } from '../components/bot-avatar';
 import { ChatTop } from '../components/bots';
 import { ChatBot, type Bot } from '../lib/bots';
 import { streamsForChat, type ActiveStream } from '../lib/streams';
@@ -109,14 +111,18 @@ export function BotChat({
       if (busy) return;
       const editor = document.querySelector('.bot-chat-route .composer-editor');
       if (editor?.textContent?.trim()) return;
+      if (bot.nodsky) return;
       onNavigate('/');
     };
     window.addEventListener('keydown', leave, true);
     return () => window.removeEventListener('keydown', leave, true);
-  }, [visible, onNavigate]);
+  }, [visible, onNavigate, bot.nodsky]);
   const scoped = useMemo<AppState>(
     () => ({
       ...state,
+      ...(bot.nodsky
+        ? { configuration: { ...state.configuration, modelAlternative: undefined } }
+        : {}),
       messages: page?.messages ?? ([] as Message[]),
       turns: state.turns.filter((turn) => turn.botId === bot.id),
       hasEarlierMessages: page?.hasMore ?? false,
@@ -130,12 +136,32 @@ export function BotChat({
       ),
       activity: state.activity?.filter((item) => item.botId === bot.id),
     }),
-    [state, page, bot.id],
+    [state, page, bot.id, bot.nodsky],
   );
   const chatStreams = useMemo(() => streamsForChat(streams, bot.id), [streams, bot.id]);
+  const floatingSky =
+    typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('nodsky');
   return (
-    <div className="bot-chat-route chat-surface">
-      <ChatTop bot={bot} toolsRef={setTools} />
+    <div className="bot-chat-route chat-surface" data-sky={bot.nodsky}>
+      {!floatingSky &&
+        (bot.nodsky ? (
+          <header className="chat-top sky-exit">
+            <NodAvatar size="sm" state={bot.status === 'working' ? 'working' : 'idle'} />
+            <strong>Nodsky</strong>
+            <span role="status">
+              {bot.status === 'working'
+                ? 'Working…'
+                : bot.status === 'needs_you'
+                  ? 'Needs you'
+                  : 'ChatGPT · Codex'}
+            </span>
+            <Button variant="ghost" onClick={() => returnToChat()}>
+              Back to Nod
+            </Button>
+          </header>
+        ) : (
+          <ChatTop bot={bot} toolsRef={setTools} />
+        ))}
       {!page && failure && (
         <div className="initial-loading">
           <Notice>{failure}</Notice>

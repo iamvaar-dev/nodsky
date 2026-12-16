@@ -1,3 +1,6 @@
+import { googleGrounding } from '../src/providers/google-grounding.ts';
+import type { LiveTrace } from '../src/shared/nodsky-trace.ts';
+import { liveHistory } from '../src/server/nodsky-trace.ts';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -50,6 +53,24 @@ import { createSandbox } from '../src/providers/pi/sandbox.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createLocalFiles, localFileRules } from '../src/server/local-files.ts';
 import { computerAppRule, createComputerUse, systemShortcut } from '../src/server/computer-use.ts';
+import {
+  createNodskyLive,
+  NodskyBackground,
+  createGeminiLiveWire,
+  GeminiLiveSession,
+  validateGeminiSteps,
+} from '../src/server/nodsky-live.ts';
+import { createNodskyDecision } from '../src/server/nodsky-decision.ts';
+import {
+  StepLedger,
+  checkStepGranularity,
+  decisionErrorReason,
+  parseVerifierReply,
+  validateStepMeta,
+} from '../src/server/nodsky-step.ts';
+import { cleanBrainLabel, LiveWorkingGraph, nodskyBrain } from '../src/server/nodsky-brain.ts';
+import { matchAxControl } from '../src/server/nodsky-resolver.ts';
+import { liveTrace } from '../src/shared/nodsky-trace.ts';
 import { fileBytes } from '../src/shared/files.ts';
 import type { Pool } from 'pg';
 
@@ -2364,7 +2385,7 @@ test('local files stay in home, skip secrets and kept-out folders, and never ove
   }
 });
 
-test('computer use refuses blocked apps, keeps browsers view-only and acts only on refs Nod showed', async () => {
+test('computer use refuses blocked apps, scopes browser navigation and acts only on refs Nod showed', async () => {
   for (const bundle of [
     'com.apple.Terminal',
     'com.googlecode.iterm2',
@@ -2493,6 +2514,10 @@ test('computer use refuses blocked apps, keeps browsers view-only and acts only 
     { role: 'textfield', name: 'Password', ref_id: '@sfind001:e2', states: ['secure'] },
   ];
   const computer = createComputerUse(pool, 'owner', {
+    publicUrl: (value) =>
+      publicUrl(value, async (host) => [
+        { address: host === 'private.test' ? '127.0.0.1' : '93.184.216.34', family: 4 },
+      ]),
     platform: 'darwin',
     desktop: {
       request: async (request) => {
@@ -2601,6 +2626,26 @@ test('computer use refuses blocked apps, keeps browsers view-only and acts only 
     'COMPUTER_SNAPSHOT',
     await computer.prepare(turn, 'COMPUTER_SNAPSHOT', { pid: 11 }),
   )) as { tree: string };
+  const pointer = { pid: 11, window: 'w-1', ref: '@sdraft01:e1' };
+  await assert.rejects(
+    computer.prepare(turn, 'COMPUTER_HOVER', { ...pointer, window: 'w-2' }),
+    /outside/,
+  );
+  const drag = await computer.prepare(turn, 'COMPUTER_DRAG', { ...pointer, to: '@sdraft01:e2' });
+  assert.equal(computer.needsCheck('COMPUTER_DRAG', drag), true);
+  assert.equal(computer.checked('COMPUTER_DRAG', drag).to, undefined);
+  window.children[1]!.name = 'Changed';
+  await assert.rejects(computer.execute(turn, 'COMPUTER_DRAG', drag), /changed/);
+  assert.ok(!calls.some((call) => call.op === 'drag'));
+  window.children[1]!.name = 'Subject';
+  const scroll = await computer.prepare(turn, 'COMPUTER_SCROLL', {
+    ...pointer,
+    direction: 'down',
+    amount: 4,
+  });
+  await computer.execute(turn, 'COMPUTER_SCROLL', scroll);
+  assert.equal(calls.at(-1)?.expected, scroll.windowBinding?.state);
+  assert.equal(calls.at(-1)?.amount, 4);
   assert.match(snapshot.tree, /button "Send" @sdraft01:e1/);
   assert.match(snapshot.tree, /\[password, hidden\]/);
   assert.doesNotMatch(snapshot.tree, /@sdraft01:e3/);
@@ -2856,11 +2901,37 @@ test('computer use refuses blocked apps, keeps browsers view-only and acts only 
     'COMPUTER_SNAPSHOT',
     await computer.prepare(turn, 'COMPUTER_SNAPSHOT', { pid: 12 }),
   );
-  await assert.rejects(
-    computer.prepare(turn, 'COMPUTER_KEY', { pid: 12, keys: 'cmd+n' }),
-    /can only look at it/,
-  );
+  const chromeKey = await computer.prepare(turn, 'COMPUTER_KEY', { pid: 12, keys: 'cmd+n' });
+  assert.equal(chromeKey.app?.bundle, 'com.google.Chrome');
 
+  const browser = { bundle: 'com.google.Chrome' };
+  for (const url of [
+    'https://private.test/',
+    'file:///tmp/sample',
+    'http://public.test',
+    'https://a:b@public.test',
+  ])
+    await assert.rejects(computer.prepare(turn, 'COMPUTER_OPEN', { ...browser, url }));
+  const url = 'https://public.test/articles';
+  const navigation = await computer.prepare(turn, 'COMPUTER_OPEN', { ...browser, url });
+  assert.equal(computer.checked('COMPUTER_OPEN', navigation).url, url);
+  await computer.execute(turn, 'COMPUTER_OPEN', navigation);
+  assert.equal(calls.findLast((call) => call.op === 'open')?.url, url);
+  const arrow = await computer.prepare(turn, 'COMPUTER_KEY', {
+    pid: 12,
+    window: 'w-2',
+    keys: 'down',
+  });
+  const oldWindows = apps[1]!.windows;
+  apps[1]!.windows = [];
+  await assert.rejects(computer.execute(turn, 'COMPUTER_KEY', arrow), /no longer visible/);
+  apps[1]!.windows = oldWindows;
+  const chromeAddress = await computer.prepare(turn, 'COMPUTER_KEY', {
+    pid: 12,
+    window: 'w-2',
+    keys: 'cmd+l',
+  });
+  assert.equal(chromeAddress.window, 'w-2');
   assert.doesNotMatch(menu.tree, /Services/);
   await assert.rejects(
     computer.prepare(turn, 'COMPUTER_SNAPSHOT', { pid: 11, ref: '@smenu001:e3' }),
@@ -2913,6 +2984,219 @@ test('computer use refuses blocked apps, keeps browsers view-only and acts only 
     computer.prepare(turn, 'COMPUTER_PRESS', { ref: '@sdraft01:e1' }),
     /no snapshot with that ref/,
   );
+});
+
+test('Nodsky binds full-screen frames to guarded coordinate actions and refuses blocked or stale targets', async () => {
+  const calls: Array<Record<string, unknown>> = [];
+  const frameId = 'f-0123456789abcdef';
+  let frontmost = { pid: 11, bundle: 'com.apple.TextEdit', app: 'TextEdit' };
+  let hit: Record<string, unknown> | null = {
+    pid: 11,
+    bundle: 'com.apple.TextEdit',
+    app: 'TextEdit',
+    windowId: 'w-1',
+    title: 'Draft',
+    bounds: { x: 0, y: 0, width: 1000, height: 800 },
+    secure: false,
+  };
+  let dropHit: Record<string, unknown> | null = hit;
+  const computer = createComputerUse(
+    {
+      query: async (sql: string) => {
+        if (sql.includes('FROM preferences'))
+          return { rows: [{ computer_use: true, computer_keep_out: ['com.example.secret'] }] };
+        if (sql.includes('WITH RECURSIVE'))
+          return {
+            rows: [
+              {
+                id: 'root-sky',
+                parent_turn_id: null,
+                source: 'user',
+                message_id: 'm1',
+                proactive: false,
+              },
+            ],
+          };
+        return { rows: [] };
+      },
+    } as never,
+    'owner',
+    {
+      platform: 'darwin',
+      publicUrl: (value) => publicUrl(value, async () => [{ address: '93.184.216.34', family: 4 }]),
+      desktop: {
+        request: async (request) => {
+          calls.push(request);
+          if (request.op === 'displays')
+            return {
+              displays: [
+                {
+                  index: 0,
+                  id: '1',
+                  primary: true,
+                  bounds: { x: 0, y: 0, width: 1000, height: 800 },
+                  scale: 2,
+                },
+              ],
+            };
+          if (request.op === 'apps')
+            return {
+              apps: [
+                { pid: 11, bundle: 'com.apple.TextEdit', name: 'TextEdit' },
+                { pid: 12, bundle: 'com.google.Chrome', name: 'Chrome' },
+              ],
+            };
+          if (request.op === 'windows') return { windows: [{ id: 'w-1', title: 'Draft' }] };
+          if (request.op === 'open')
+            return {
+              pid: 12,
+              windowId: 'w-2',
+              title: 'Example',
+              documentUrl: 'https://public.test/ok',
+            };
+          if (request.op === 'screenshot' && request.screen !== undefined)
+            return {
+              frameId,
+              displayIndex: 0,
+              displayId: '1',
+              displayBounds: { x: 0, y: 0, width: 1000, height: 800 },
+              scale: 2,
+              width: 1440,
+              height: 1152,
+              hash: 'h1',
+              capturedAt: new Date().toISOString(),
+              frontmost,
+              image: 'synthetic',
+            };
+          if (request.op === 'hit_test') return { hit: request.x === 800 ? dropHit : hit };
+          return { done: true };
+        },
+      },
+    },
+  );
+  const turn = { turnId: 't1', threadId: 'th1' };
+  const displays = (await computer.execute(turn, 'COMPUTER_DISPLAYS', {})) as {
+    displays: Array<{ id: string }>;
+  };
+  assert.equal(displays.displays[0]?.id, '1');
+
+  frontmost = { pid: 99, bundle: 'com.1password.1password', app: '1Password' };
+  await assert.rejects(
+    computer.execute(turn, 'COMPUTER_SCREENSHOT', { screen: 0 }),
+    /password manager/,
+  );
+
+  frontmost = { pid: 11, bundle: 'com.apple.TextEdit', app: 'TextEdit' };
+  const shot = (await computer.execute(turn, 'COMPUTER_SCREENSHOT', { screen: 0 })) as {
+    frameId: string;
+  };
+  assert.equal(shot.frameId, frameId);
+
+  const click = await computer.prepare(turn, 'COMPUTER_CLICK_AT', {
+    frame: frameId,
+    x: 500,
+    y: 500,
+  });
+  assert.equal(computer.needsCheck('COMPUTER_CLICK_AT', click), true);
+  assert.equal(computer.reviewMode('COMPUTER_OPEN', {}), 'none');
+  assert.equal(computer.reviewMode('COMPUTER_SCROLL_AT', click), 'none');
+  assert.equal(computer.reviewMode('COMPUTER_CLICK_AT', click), 'none');
+  assert.equal(
+    computer.reviewMode('COMPUTER_PRESS', {
+      control: { role: 'button', name: 'Open iam profile', window: 'Chrome' },
+    }),
+    'none',
+  );
+  assert.equal(
+    computer.reviewMode('COMPUTER_PRESS', {
+      control: { role: 'button', name: 'Delete account', window: 'App' },
+    }),
+    'local',
+  );
+  assert.equal(computer.reviewMode('COMPUTER_KEY', { keys: 'down' }), 'none');
+  assert.equal(computer.reviewMode('COMPUTER_KEY', { keys: 'cmd+b' }), 'none');
+  assert.equal(computer.reviewMode('COMPUTER_KEY', { keys: 'cmd+q' }), 'local');
+  assert.equal(computer.reviewMode('COMPUTER_KEY', { keys: 'cmd+w' }), 'local');
+  assert.equal(computer.reviewMode('COMPUTER_TYPE', { replacesText: true }), 'local');
+  assert.equal(computer.reviewMode('COMPUTER_TYPE', { replacesText: false }), 'none');
+  assert.equal(computer.reviewMode('COMPUTER_COPY_REGION', {}), 'local');
+  assert.equal(await computer.reviewLocal('COMPUTER_CLICK_AT', click), 'denied');
+  assert.equal(computer.checked('COMPUTER_CLICK_AT', click).surface, 'visual');
+
+  hit = { ...hit, pid: 55, bundle: 'com.apple.Terminal', app: 'Terminal', windowId: 'w-term' };
+  await assert.rejects(computer.execute(turn, 'COMPUTER_CLICK_AT', click), /terminal/);
+
+  hit = {
+    pid: 11,
+    bundle: 'com.apple.TextEdit',
+    app: 'TextEdit',
+    windowId: 'w-1',
+    title: 'Draft',
+    bounds: { x: 0, y: 0, width: 1000, height: 800 },
+    secure: true,
+  };
+  await assert.rejects(
+    computer.prepare(turn, 'COMPUTER_CLICK_AT', { frame: frameId, x: 500, y: 500 }),
+    /password/,
+  );
+
+  hit = {
+    pid: 11,
+    bundle: 'com.apple.TextEdit',
+    app: 'TextEdit',
+    windowId: 'w-1',
+    title: 'Draft',
+    bounds: { x: 0, y: 0, width: 1000, height: 800 },
+    secure: false,
+  };
+  dropHit = {
+    pid: 77,
+    bundle: 'com.example.secret',
+    app: 'Secret',
+    windowId: 'w-s',
+    bounds: { x: 0, y: 0, width: 1000, height: 800 },
+    secure: false,
+  };
+  await assert.rejects(
+    computer.prepare(turn, 'COMPUTER_DRAG_AT', {
+      frame: frameId,
+      x: 200,
+      y: 200,
+      toX: 800,
+      toY: 200,
+    }),
+    /keeps Nod out/,
+  );
+
+  dropHit = {
+    pid: 12,
+    bundle: 'com.google.Chrome',
+    app: 'Chrome',
+    windowId: 'w-2',
+    title: 'Example',
+    bounds: { x: 0, y: 0, width: 1000, height: 800 },
+    secure: false,
+  };
+  await computer.execute(turn, 'COMPUTER_CLICK_AT', click);
+  assert.equal(calls.at(-1)?.op, 'click_at');
+  assert.deepEqual({ x: calls.at(-1)?.x, y: calls.at(-1)?.y }, { x: 500, y: 400 });
+
+  const openBrowser = await computer.prepare(turn, 'COMPUTER_OPEN', {
+    bundle: 'com.google.Chrome',
+    url: 'https://public.test/ok',
+  });
+  const opened = (await computer.execute(turn, 'COMPUTER_OPEN', openBrowser)) as {
+    navigation?: { verified: boolean };
+  };
+  assert.equal(opened.navigation?.verified, true);
+
+  await computer.execute(turn, 'COMPUTER_ANNOTATE', {
+    kind: 'label',
+    x: 100,
+    y: 200,
+    text: 'Here',
+  });
+  assert.equal(calls.at(-1)?.op, 'annotate');
 });
 
 test('turning computer use off cancels input waiting on a read, even if that read ignores cancellation', async () => {
@@ -3795,4 +4079,2635 @@ test('docker workspace polls through transient daemon or container restarts with
   await abortWorkspace.dispose();
   await pending;
   assert.ok(Date.now() - started < 1_000);
+});
+
+test('Nodsky Gemini Live uses NON_BLOCKING warm WebSocket, ordered frames, redaction, and safe stop', async () => {
+  const secretKey = 'AIzaSySyntheticTestKey000000000000000000';
+  const wire = createGeminiLiveWire(secretKey, 'gemini-4-live', 'Keep replies brief.');
+  const setupPayload = wire.setup('resume-1') as {
+    setup: {
+      model: string;
+      outputAudioTranscription: Record<string, unknown>;
+      contextWindowCompression: { slidingWindow: Record<string, unknown> };
+      sessionResumption: { handle?: string };
+      tools: Array<{ functionDeclarations: Array<{ behavior: string }> }>;
+    };
+  };
+  assert.equal(setupPayload.setup.model, 'models/gemini-4-live');
+  assert.deepEqual(setupPayload.setup.outputAudioTranscription, {});
+  assert.deepEqual(setupPayload.setup.contextWindowCompression, { slidingWindow: {} });
+  assert.equal(setupPayload.setup.sessionResumption.handle, 'resume-1');
+  assert.equal(setupPayload.setup.tools[0]?.functionDeclarations[0]?.behavior, 'NON_BLOCKING');
+
+  assert.deepEqual(validateGeminiSteps([{ action: 'apps' }]), [{ action: 'apps' }]);
+  assert.deepEqual(validateGeminiSteps([{ action: 'observe' }]), [{ action: 'observe' }]);
+  assert.deepEqual(validateGeminiSteps([{ action: 'open', text: 'Obsidian' }]), [
+    { action: 'open', text: 'Obsidian' },
+  ]);
+  assert.throws(
+    () => validateGeminiSteps([{ action: 'press', text: 'cmd+space' }]),
+    /system shortcut/,
+  );
+  assert.equal(
+    validateGeminiSteps([{ action: 'open', text: 'Google Chrome' }])[0]?.bundle,
+    'com.google.Chrome',
+  );
+  assert.equal(
+    validateGeminiSteps([
+      { action: 'open_url', text: 'https://example.com/docs', app: 'safari' },
+    ])[0]?.bundle,
+    'com.apple.Safari',
+  );
+  assert.throws(
+    () => validateGeminiSteps([{ action: 'open_url', text: 'http://localhost:3000' }]),
+    /https:\/\//,
+  );
+  assert.throws(
+    () => validateGeminiSteps([{ action: 'open_url', text: 'https://user:pass@example.com' }]),
+    /https:\/\//,
+  );
+  assert.deepEqual(
+    validateGeminiSteps([{ action: 'window', operation: 'move', x: 100, y: 200, app: 'Safari' }]),
+    [{ action: 'window', operation: 'move', x: 100, y: 200, app: 'Safari' }],
+  );
+  assert.throws(
+    () => validateGeminiSteps([{ action: 'window', operation: 'resize', w: 0, h: 400 }]),
+    /w and h/,
+  );
+  assert.deepEqual(
+    validateGeminiSteps([{ action: 'drag', x: 100, y: 200, toX: 500, toY: 600, ms: 250 }]),
+    [{ action: 'drag', x: 100, y: 200, toX: 500, toY: 600, ms: 250 }],
+  );
+  assert.deepEqual(validateGeminiSteps([{ action: 'drag', x: -2, y: 1003, x2: 400, y2: 500 }]), [
+    { action: 'drag', x: 0, y: 1000, x2: 400, y2: 500, toX: 400, toY: 500 },
+  ]);
+  assert.deepEqual(
+    validateGeminiSteps([
+      {
+        action: 'drag',
+        points: [
+          { x: 100, y: 100 },
+          { x: 150, y: 180 },
+          { x: 220, y: 120 },
+        ],
+      },
+    ]),
+    [
+      {
+        action: 'drag',
+        points: [
+          { x: 100, y: 100 },
+          { x: 150, y: 180 },
+          { x: 220, y: 120 },
+        ],
+        x: 100,
+        y: 100,
+        toX: 220,
+        toY: 120,
+      },
+    ],
+  );
+  const orbit = {
+    action: 'drag',
+    button: 'middle',
+    modifiers: ['shift'],
+    x: 200,
+    y: 300,
+    toX: 350,
+    toY: 400,
+  };
+  assert.throws(() => validateGeminiSteps([{ ...orbit, modifiers: ['cmd'] }]), /modifiers/);
+  assert.throws(() => validateGeminiSteps([{ ...orbit, button: 'unknown' }]), /button/);
+  const path = validateGeminiSteps([
+    {
+      ...orbit,
+      points: [
+        { x: 40, y: 40 },
+        { x: 120, y: 150 },
+      ],
+    },
+  ])[0]!;
+  assert.deepEqual([path.x, path.y, path.toX, path.toY], [40, 40, 120, 150]);
+  assert.throws(
+    () => validateGeminiSteps([{ action: 'drag', points: [{ x: 100, y: 100 }] }]),
+    /2-32/,
+  );
+  assert.throws(() => validateGeminiSteps([{ action: 'click', x: 1200, y: 100 }]), /position/);
+  assert.equal(validateGeminiSteps([{ action: 'press', keys: 'Command+l' }])[0]?.text, 'cmd+l');
+  assert.equal(
+    validateGeminiSteps([{ action: 'open_url', url: 'https://example.com' }])[0]?.text,
+    'https://example.com/',
+  );
+  assert.deepEqual(validateGeminiSteps([{ action: 'scroll', dy: 250.4 }]), [
+    { action: 'scroll', dy: 250, dx: 0 },
+  ]);
+  assert.deepEqual(validateGeminiSteps([{ action: 'scroll', dx: -120 }]), [
+    { action: 'scroll', dx: -120, dy: 0 },
+  ]);
+  assert.equal(validateGeminiSteps([{ action: 'press', text: 'Command+l' }])[0]?.text, 'cmd+l');
+  assert.equal(
+    validateGeminiSteps([{ action: 'press', text: 'Control+Option+Del' }])[0]?.text,
+    'ctrl+opt+delete',
+  );
+
+  const sockets: MockSocket[] = [];
+  class MockSocket extends EventEmitter {
+    readyState = 1;
+    sent: Array<Record<string, unknown>> = [];
+    url: string;
+    constructor(url: string) {
+      super();
+      this.url = url;
+      sockets.push(this);
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw: string) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      this.sent.push(parsed);
+      if (parsed.setup) {
+        queueMicrotask(() =>
+          this.emit(
+            'message',
+            JSON.stringify({
+              setupComplete: {},
+              sessionResumptionUpdate: { newHandle: 'h-next', resumable: true },
+            }),
+          ),
+        );
+      } else if (parsed.clientContent) {
+        queueMicrotask(() => {
+          this.emit(
+            'message',
+            JSON.stringify({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: 'call-1',
+                    name: 'desktop',
+                    args: { steps: [{ action: 'click', x: 500, y: 250 }] },
+                  },
+                ],
+              },
+            }),
+          );
+          this.emit('message', JSON.stringify({ serverContent: { turnComplete: true } }));
+        });
+      } else if (parsed.toolResponse) {
+        queueMicrotask(() =>
+          this.emit(
+            'message',
+            JSON.stringify({
+              serverContent: {
+                outputTranscription: { text: 'Opened it.' },
+                turnComplete: true,
+              },
+            }),
+          ),
+        );
+      }
+    }
+    close() {
+      this.readyState = 3;
+      this.emit('close', 1000, '');
+    }
+  }
+
+  let frameIndex = 0;
+  const frames = ['frame-a', 'frame-a', 'frame-a', 'frame-b'];
+  const executed: string[] = [];
+  const session = new GeminiLiveSession(
+    {
+      apiKey: secretKey,
+      model: 'gemini-4-live',
+      captureFrame: async () => ({
+        image: frames[Math.min(frameIndex++, frames.length - 1)]!,
+        bounds: { x: 0, y: 0, width: 1000, height: 800 },
+      }),
+      observeHints: async () => 'button Save @ 500,250',
+      executeStep: async (step) => {
+        executed.push(step.action);
+        return 'clicked';
+      },
+    },
+    MockSocket as never,
+  );
+
+  const first = await session.ask('click Save');
+  assert.equal(first.reply, 'Opened it.');
+  assert.equal(first.unchanged, true);
+  assert.equal(first.actionsRun, 1);
+  assert.deepEqual(executed, ['click']);
+  assert.equal(sockets.length, 1);
+  const userTurn = sockets[0]!.sent[1] as {
+    clientContent: {
+      turns: Array<{ parts: Array<{ text?: string; inlineData?: { data: string } }> }>;
+    };
+  };
+  assert.equal(userTurn.clientContent.turns[0]?.parts[0]?.inlineData?.data, 'frame-a');
+  assert.equal(
+    userTurn.clientContent.turns[0]?.parts[1]?.text,
+    'Full display. Coordinates refer to this full image.\nbutton Save @ 500,250',
+  );
+  assert.equal(userTurn.clientContent.turns[0]?.parts[2]?.text, 'click Save');
+  const toolResp = sockets[0]!.sent[2] as {
+    toolResponse: {
+      functionResponses: Array<{
+        response: { output?: string; screen?: string; note?: string };
+        parts?: Array<{ inlineData?: { data?: string } }>;
+      }>;
+    };
+  };
+  assert.equal(toolResp.toolResponse.functionResponses[0]?.response.screen, 'unchanged');
+  assert.equal(toolResp.toolResponse.functionResponses[0]?.parts?.[0]?.inlineData?.data, 'frame-a');
+  assert.match(
+    String(toolResp.toolResponse.functionResponses[0]?.response.note),
+    /No visible change/,
+  );
+  assert.match(
+    String(toolResp.toolResponse.functionResponses[0]?.response.output),
+    /button Save @ 500,250/,
+  );
+
+  let secondCallId = 0;
+  class SecondSocket extends MockSocket {
+    override send(raw: string) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      this.sent.push(parsed);
+      if (parsed.clientContent) {
+        queueMicrotask(() =>
+          this.emit(
+            'message',
+            JSON.stringify({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: `call-b-${++secondCallId}`,
+                    name: 'desktop',
+                    args: { steps: [{ action: 'click', x: 100, y: 200 }] },
+                  },
+                ],
+              },
+            }),
+          ),
+        );
+      } else super.send(raw);
+    }
+  }
+  const warmSession = new GeminiLiveSession(
+    {
+      apiKey: secretKey,
+      model: 'gemini-4-live',
+      captureFrame: async () => ({
+        image: frames[Math.min(frameIndex++, frames.length - 1)]!,
+        bounds: { x: 0, y: 0, width: 1000, height: 800 },
+      }),
+      executeStep: async () => 'ok',
+    },
+    SecondSocket as never,
+  );
+  const countBefore = sockets.length;
+  await warmSession.ask('first');
+  await warmSession.ask('second');
+  assert.equal(sockets.length, countBefore + 1);
+  warmSession.close();
+  session.close();
+
+  class RejectSocket extends EventEmitter {
+    readyState = 1;
+    constructor(_url: string) {
+      super();
+      queueMicrotask(() => this.emit('close', 1007, `Bad key ${secretKey}`));
+    }
+    send() {}
+    close() {}
+  }
+  const rejected = new GeminiLiveSession(
+    {
+      apiKey: secretKey,
+      model: 'gemini-4-live',
+      captureFrame: async () => ({ image: 'x' }),
+      executeStep: async () => '',
+    },
+    RejectSocket as never,
+  );
+  await assert.rejects(rejected.ask('hi'), (error: Error) => {
+    assert.match(error.message, /Settings → Models/);
+    assert.doesNotMatch(error.message, new RegExp(secretKey));
+    return true;
+  });
+
+  class CancelSocket extends EventEmitter {
+    readyState = 1;
+    constructor(_url: string) {
+      super();
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw: string) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed.setup) {
+        queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+      } else if (parsed.clientContent) {
+        queueMicrotask(() =>
+          this.emit('message', JSON.stringify({ toolCallCancellation: { ids: ['c-1'] } })),
+        );
+      }
+    }
+    close() {}
+  }
+  const cancelled = new GeminiLiveSession(
+    {
+      apiKey: secretKey,
+      model: 'gemini-4-live',
+      captureFrame: async () => ({ image: 'frame-c' }),
+      executeStep: async () => 'never',
+    },
+    CancelSocket as never,
+  );
+  await assert.rejects(cancelled.ask('cancel me'), /Cancelled/);
+  cancelled.close();
+});
+
+test('Nodsky Gemini Live continues repeated navigation after fresh frames and keeps one conversation', async (t) => {
+  let sockets = 0;
+  const delivered: string[] = [];
+  const prompts: string[] = [];
+  let counter = 0;
+  class NavigationSocket extends EventEmitter {
+    readyState = 1;
+    constructor() {
+      super();
+      sockets++;
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw: string) {
+      const message = JSON.parse(raw);
+      queueMicrotask(() => {
+        const emit = (payload: unknown) => this.emit('message', JSON.stringify(payload));
+        if (message.setup) {
+          emit({ setupComplete: {} });
+          return;
+        }
+        if (message.clientContent) prompts.push(message.clientContent.turns[0].parts.at(-1).text);
+        if (prompts.length === 1 || delivered.length === 6) {
+          emit({
+            serverContent: {
+              outputTranscription: { text: 'Reached the section.' },
+              turnComplete: true,
+            },
+          });
+          return;
+        }
+        const key = ['down', 'down', 'up', 'down', 'up', 'down'][delivered.length];
+        emit({
+          toolCall: {
+            functionCalls: [
+              {
+                id: 'nav-' + ++counter,
+                name: 'desktop',
+                args: { steps: [{ action: 'press', text: key }] },
+              },
+            ],
+          },
+        });
+        emit({ serverContent: { turnComplete: true } });
+      });
+    }
+    close() {}
+  }
+  const root = await mkdtemp(join(tmpdir(), 'sky-history-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const history = liveHistory(root, 'owner-a');
+  const session = new GeminiLiveSession(
+    {
+      apiKey: 'synthetic',
+      onTrace: history.save,
+      observeHints: async (_signal, _bounds, _front, _apps, trace) => {
+        trace?.add({ event: 'controls', count: 3, controls: 'available' });
+        return 'Private synthetic control';
+      },
+      model: 'gemini-4-live',
+      captureFrame: async () => ({
+        image: 'page-' + delivered.length,
+        frontmost: { pid: delivered.length ? 100 : 200, windowTitle: 'Private synthetic window' },
+      }),
+      executeStep: async (step) => {
+        delivered.push(step.text!);
+        return 'key delivered';
+      },
+    },
+    NavigationSocket as never,
+  );
+  t.after(() => session.close());
+  await session.ask('Find the section');
+  const result = await session.ask('Keep navigating');
+  assert.equal(result.actionsRun, 6);
+  assert.deepEqual(delivered, ['down', 'down', 'up', 'down', 'up', 'down']);
+  assert.equal(sockets, 1);
+  await history.list();
+  const records = await liveHistory(root, 'owner-a').list();
+  assert.equal(records.length, 2);
+  const events = records[0]!.events;
+  assert.deepEqual(
+    events.filter((item) => item.action).map((item) => item.round),
+    [1, 2, 3, 4, 5, 6],
+  );
+  assert.ok(events.some((item) => item.focus === 'changed' && item.screen === 'changed'));
+  assert.ok(events.some((item) => item.controls === 'available' && item.count === 3));
+  assert.ok(events.some((item) => item.event === 'model' && item.durationMs !== undefined));
+  const dir = join(root, 'nodsky-diagnostics');
+  const raw = await readFile(join(dir, (await readdir(dir))[0]!), 'utf8');
+  assert.doesNotMatch(
+    raw,
+    /private|synthetic|page-|nav-|key delivered|reached the section|Keep navigating|owner-a/i,
+  );
+  const other = liveHistory(root, 'owner-b');
+  assert.deepEqual(await other.list(), []);
+  for (let i = 0; i < 12; i++) history.save({ ...records[0]!, durationMs: i });
+  const recent = await history.list();
+  assert.equal(recent.length, 10);
+  assert.equal(recent[0]?.durationMs, 11);
+  await history.clear();
+  assert.deepEqual(await history.list(), []);
+  assert.deepEqual(prompts, ['Find the section', 'Keep navigating']);
+});
+
+test('Nodsky Gemini Live fences cancelled connections and late tool messages from prior turns', async (t) => {
+  const sockets: DelayedSocket[] = [];
+  class DelayedSocket extends EventEmitter {
+    readyState = 1;
+    sent: string[] = [];
+    constructor() {
+      super();
+      sockets.push(this);
+      queueMicrotask(() => this.emit('open'));
+    }
+    receive(payload: unknown) {
+      this.emit('message', JSON.stringify(payload));
+    }
+    send(raw: string) {
+      this.sent.push(raw);
+    }
+    close() {}
+  }
+  let captures = 0;
+  let inputs = 0;
+  const session = new GeminiLiveSession(
+    {
+      apiKey: 'synthetic',
+      model: 'gemini-4-live',
+      captureFrame: async () => ({ image: 'frame-' + ++captures }),
+      executeStep: async () => {
+        inputs++;
+        return 'unexpected';
+      },
+    },
+    DelayedSocket as never,
+  );
+  t.after(() => session.close());
+  const pending = session.ask('cancel before connection');
+  session.stop();
+  sockets[0]!.receive({ setupComplete: {} });
+  await assert.rejects(pending, /Cancelled/);
+  assert.equal(captures, 0);
+  const first = session.ask('first');
+  await delay(0);
+  session.stop();
+  await assert.rejects(first, /Cancelled/);
+  const second = session.ask('second');
+  await delay(0);
+  const currentSocket = sockets.at(-1)!;
+  currentSocket.receive({ setupComplete: {} });
+  await delay(0);
+  sockets[0]!.receive({
+    toolCall: {
+      functionCalls: [
+        { id: 'old', name: 'desktop', args: { steps: [{ action: 'press', text: 'down' }] } },
+      ],
+    },
+  });
+  currentSocket.receive({
+    serverContent: { outputTranscription: { text: 'Fresh reply' }, turnComplete: true },
+  });
+  assert.equal((await second).reply, 'Fresh reply');
+  assert.equal(inputs, 0);
+  assert.equal(captures, 1);
+});
+
+test('Nodsky Gemini Live waits for browser evidence and separates narration from the final answer', async (t) => {
+  const frames = ['start', 'navigation', 'loading', 'loaded'];
+  let n = 0;
+  const delivered: string[] = [];
+  const responses: Array<{
+    response: { error?: string };
+    parts: Array<{ inlineData: { data: string } }>;
+  }> = [];
+  class BrowserSocket extends EventEmitter {
+    readyState = 1;
+    constructor() {
+      super();
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw: string) {
+      const packet = JSON.parse(raw);
+      const emit = (data: unknown) => this.emit('message', JSON.stringify(data));
+      queueMicrotask(() => {
+        if (packet.setup) {
+          emit({ setupComplete: {} });
+          return;
+        }
+        if (packet.toolResponse) responses.push(packet.toolResponse.functionResponses[0]);
+        if (responses.length === 2) {
+          emit({
+            serverContent: {
+              modelTurn: {
+                parts: [{ thought: true, text: 'internal' }, { text: 'Page visible.' }],
+              },
+              turnComplete: true,
+            },
+          });
+          return;
+        }
+        emit({ serverContent: { outputTranscription: { text: 'Premature claim.' } } });
+        const steps: Record<string, unknown>[] = [
+          { action: 'open_url', text: 'https://example.test/', app: 'safari' },
+        ];
+        if (!responses.length) steps.push({ action: 'click', x: 12, y: 30 });
+        emit({
+          toolCall: {
+            functionCalls: [{ id: 'nav-' + responses.length, name: 'desktop', args: { steps } }],
+          },
+        });
+        emit({
+          serverContent: { outputTranscription: { text: 'Still loading.' }, turnComplete: true },
+        });
+      });
+    }
+    close() {}
+  }
+  const live = new GeminiLiveSession(
+    {
+      apiKey: 'synthetic',
+      model: 'gemini-4-live',
+      captureFrame: async () => ({ image: frames[n++]! }),
+      executeStep: async (step) => {
+        delivered.push(step.action);
+        return 'requested';
+      },
+    },
+    BrowserSocket as never,
+  );
+  t.after(() => live.close());
+  const result = await live.ask('Navigate in Safari');
+  assert.deepEqual(delivered, ['open_url']);
+  assert.equal(result.reply, 'Page visible.');
+  assert.ok(responses[0]?.response.error);
+  assert.equal(responses[1]?.parts[0]?.inlineData.data, 'loaded');
+});
+
+test('Nodsky Gemini Live recovers from validation and focus errors using fresh context and still hard-stops on fatal errors', async () => {
+  const secretKey = 'AIzaSySyntheticTestKey000000000000000001';
+  const recoverySent: Array<Record<string, unknown>> = [];
+  let turnPhase = 0;
+  class RecoverySocket extends EventEmitter {
+    readyState = 1;
+    constructor(_url: string) {
+      super();
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw: string) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      recoverySent.push(parsed);
+      if (parsed.setup) {
+        queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+      } else if (parsed.clientContent) {
+        queueMicrotask(() =>
+          this.emit(
+            'message',
+            JSON.stringify({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: 'rec-1',
+                    name: 'desktop',
+                    args: { steps: [{ action: 'open_url', text: 'http://localhost:8080' }] },
+                  },
+                ],
+              },
+            }),
+          ),
+        );
+      } else if (parsed.toolResponse) {
+        turnPhase++;
+        queueMicrotask(() => {
+          if (turnPhase === 1) {
+            this.emit(
+              'message',
+              JSON.stringify({
+                toolCall: {
+                  functionCalls: [
+                    {
+                      id: 'rec-2',
+                      name: 'desktop',
+                      args: { steps: [{ action: 'press', text: 'cmd+l' }] },
+                    },
+                  ],
+                },
+              }),
+            );
+          } else if (turnPhase === 2) {
+            this.emit(
+              'message',
+              JSON.stringify({
+                toolCall: {
+                  functionCalls: [
+                    {
+                      id: 'rec-3',
+                      name: 'desktop',
+                      args: { steps: [{ action: 'click', x: 300, y: 200 }] },
+                    },
+                  ],
+                },
+              }),
+            );
+          } else {
+            this.emit(
+              'message',
+              JSON.stringify({
+                serverContent: {
+                  outputTranscription: { text: 'Recovered and clicked.' },
+                  turnComplete: true,
+                },
+              }),
+            );
+          }
+        });
+      }
+    }
+    close() {}
+  }
+
+  let captureCount = 0;
+  const session = new GeminiLiveSession(
+    {
+      apiKey: secretKey,
+      model: 'gemini-4-live',
+      maxErrorRounds: 2,
+      captureFrame: async () => {
+        captureCount++;
+        return {
+          image: `frame-rec-${captureCount}`,
+          bounds: { x: 0, y: 0, width: 1000, height: 800 },
+          frontmost:
+            captureCount <= 2
+              ? { pid: 99, bundle: 'dev.nod.desktop', app: 'Nodsky' }
+              : { pid: 42, bundle: 'com.google.Chrome', app: 'Google Chrome' },
+          openApps: [{ name: 'Google Chrome', bundle: 'com.google.Chrome' }],
+        };
+      },
+      observeHints: async (_signal, _bounds, frontmost, openApps) =>
+        [
+          frontmost?.app ? `Frontmost app: ${frontmost.app}` : '',
+          openApps?.length ? `Open apps: ${openApps.map((item) => item.name).join(', ')}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      executeStep: async (step) => {
+        if (step.action === 'press')
+          throw new Error('POLICY_DENIED: Nodsky has focus. Click the target window first.');
+        return 'clicked chrome';
+      },
+    },
+    RecoverySocket as never,
+  );
+
+  const recovered = await session.ask('open my browser and click');
+  assert.equal(recovered.reply, 'Recovered and clicked.');
+  assert.equal(recovered.actionsRun, 1);
+  const firstErrorResp = (
+    recoverySent[2] as {
+      toolResponse: { functionResponses: Array<{ response: { error?: string; output?: string } }> };
+    }
+  ).toolResponse.functionResponses[0]!.response;
+  assert.match(String(firstErrorResp.error), /https:\/\//);
+  assert.match(String(firstErrorResp.output), /Frontmost app: Nodsky/);
+  assert.match(String(firstErrorResp.output), /Open apps: Google Chrome/);
+  const secondErrorResp = (
+    recoverySent[3] as {
+      toolResponse: { functionResponses: Array<{ response: { error?: string; output?: string } }> };
+    }
+  ).toolResponse.functionResponses[0]!.response;
+  assert.match(String(secondErrorResp.error), /Nodsky has focus/);
+  assert.match(String(secondErrorResp.output), /Frontmost app: Google Chrome/);
+  session.close();
+
+  let failId = 0;
+  class AlwaysFailSocket extends EventEmitter {
+    readyState = 1;
+    constructor(_url: string) {
+      super();
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw: string) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed.setup) {
+        queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+      } else if (parsed.clientContent || parsed.toolResponse) {
+        queueMicrotask(() =>
+          this.emit(
+            'message',
+            JSON.stringify({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: `fail-${++failId}`,
+                    name: 'desktop',
+                    args: { steps: [{ action: 'click', x: failId * 10, y: 100 }] },
+                  },
+                ],
+              },
+            }),
+          ),
+        );
+      }
+    }
+    close() {}
+  }
+
+  const bounded = new GeminiLiveSession(
+    {
+      apiKey: secretKey,
+      model: 'gemini-4-live',
+      maxErrorRounds: 1,
+      captureFrame: async () => ({ image: `frame-f-${failId}` }),
+      executeStep: async () => {
+        throw new Error('ACTION_FAILED: Still blocked');
+      },
+    },
+    AlwaysFailSocket as never,
+  );
+  await assert.rejects(bounded.ask('try forever'), /ACTION_FAILED: Still blocked/);
+  assert.equal(failId, 2);
+  bounded.close();
+
+  const failedRuns: LiveTrace[] = [];
+  const hardStop = new GeminiLiveSession(
+    {
+      onTrace: (run) => failedRuns.push(run),
+      apiKey: secretKey,
+      model: 'gemini-4-live',
+      captureFrame: async () => ({ image: 'frame-h' }),
+      executeStep: async () => {
+        throw new Error('PERM_DENIED: Allow Accessibility first.');
+      },
+    },
+    AlwaysFailSocket as never,
+  );
+  failId = 0;
+  await assert.rejects(hardStop.ask('hard stop'), /PERM_DENIED: Allow Accessibility/);
+  assert.equal(failId, 1);
+  hardStop.close();
+  assert.equal(failedRuns.length, 1);
+  assert.equal(failedRuns[0]?.outcome, 'permission');
+  assert.equal(failedRuns[0]?.events.find((item) => item.action === 'click')?.reason, 'permission');
+  assert.doesNotMatch(JSON.stringify(failedRuns), /Allow Accessibility|frame-h|hard stop/);
+});
+
+test('Nodsky Gemini Live hands-free voice streams audio, emits spoken replies, and resolves pending reviews by voice', async (t) => {
+  const secretKey = 'AIzaSySyntheticTestKey000000000000000002';
+  const sent: Array<Record<string, unknown>> = [];
+  const events: Array<{ type: string; [key: string]: unknown }> = [];
+  let resolveGate: ((allow: boolean) => void) | null = null;
+  const resolvedReviews: boolean[] = [];
+
+  class VoiceSocket extends EventEmitter {
+    readyState = 1;
+    constructor(_url: string) {
+      super();
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw: string) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      sent.push(parsed);
+      if (parsed.setup) {
+        queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+      }
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  const voiceSockets: VoiceSocket[] = [];
+  class TrackedVoiceSocket extends VoiceSocket {
+    constructor(url: string) {
+      super(url);
+      voiceSockets.push(this);
+    }
+  }
+
+  let voiceFrame = 'frame-voice';
+  let voiceObserveCalls = 0;
+  const voiceSession = new GeminiLiveSession(
+    {
+      apiKey: secretKey,
+      model: 'gemini-4-live',
+      handsFree: true,
+      captureFrame: async () => ({
+        image: voiceFrame,
+        bounds: { x: 0, y: 0, width: 1000, height: 800 },
+        frontmost: { pid: 42, bundle: 'com.google.Chrome', app: 'Google Chrome' },
+        openApps: [{ name: 'Google Chrome', bundle: 'com.google.Chrome' }],
+      }),
+      observeHints: async () => {
+        voiceObserveCalls++;
+        return 'Frontmost app: Google Chrome\nOpen apps: Google Chrome\nControls: [["button","Save",200,200]]';
+      },
+      executeStep: async () =>
+        new Promise<string>((resolve, reject) => {
+          resolveGate = (allow) => {
+            voiceFrame = 'frame-voice-after';
+            if (allow) resolve('deleted item');
+            else reject(new Error('POLICY_DENIED: Cancelled by owner.'));
+          };
+        }),
+      onResolveReview: async (allow) => {
+        resolvedReviews.push(allow);
+        resolveGate?.(allow);
+        return true;
+      },
+      onEvent: (event) => events.push(event as { type: string }),
+    },
+    TrackedVoiceSocket as never,
+  );
+  t.after(() => voiceSession.close());
+
+  await voiceSession.startVoice();
+  await delay(10);
+  assert.equal(voiceSession.listening, true);
+  assert.ok(voiceObserveCalls >= 1);
+  assert.ok(
+    sent.some((msg) => {
+      const cc = msg.clientContent as
+        { turnComplete?: boolean; turns?: Array<{ parts?: Array<{ text?: string }> }> } | undefined;
+      return (
+        cc?.turnComplete === false &&
+        cc.turns?.[0]?.parts?.some((part) => part.text?.includes('Frontmost app: Google Chrome'))
+      );
+    }),
+  );
+  const sentBeforeCommand = sent.length;
+  voiceSession.sendAudio('AQID');
+  assert.ok(
+    sent.some(
+      (msg) =>
+        (msg.realtimeInput as { audio?: { data?: string } } | undefined)?.audio?.data === 'AQID',
+    ),
+  );
+
+  voiceSockets[0]!.emit(
+    'message',
+    JSON.stringify({
+      voiceActivity: { type: 'ACTIVITY_END' },
+      serverContent: { inputTranscription: { text: 'delete that item' } },
+    }),
+  );
+  await delay(10);
+  assert.ok(
+    sent
+      .slice(sentBeforeCommand)
+      .some((msg) => msg.clientContent && JSON.stringify(msg.clientContent).includes('Save')),
+  );
+  voiceSockets[0]!.emit(
+    'message',
+    JSON.stringify({
+      toolCall: {
+        functionCalls: [
+          {
+            id: 'voice-call-1',
+            name: 'desktop',
+            args: { steps: [{ action: 'click', x: 200, y: 200 }] },
+          },
+        ],
+      },
+    }),
+  );
+  await delay(10);
+  voiceSockets[0]!.emit(
+    'message',
+    JSON.stringify({
+      serverContent: { inputTranscription: { text: 'go ahead' } },
+    }),
+  );
+  await delay(20);
+  assert.deepEqual(resolvedReviews, [true]);
+
+  voiceSockets[0]!.emit(
+    'message',
+    JSON.stringify({
+      serverContent: {
+        outputTranscription: { text: 'Done, deleted it.' },
+        modelTurn: {
+          parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'BQUG' } }],
+        },
+        turnComplete: true,
+      },
+    }),
+  );
+  await delay(10);
+  assert.ok(events.some((ev) => ev.type === 'audio' && ev.data === 'BQUG'));
+  assert.ok(events.some((ev) => ev.type === 'done'));
+
+  voiceSession.stopVoice();
+  assert.equal(voiceSession.listening, false);
+  voiceSession.close();
+});
+
+test('Nodsky Gemini Live detects stuck unchanged loops and A-B oscillations with round telemetry', async (t) => {
+  const secretKey = 'AIzaSySyntheticTestKey000000000000000003';
+  const sent: Array<Record<string, unknown>> = [];
+  let callIndex = 0;
+  class StuckSocket extends EventEmitter {
+    readyState = 1;
+    constructor(_url: string) {
+      super();
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw: string) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      sent.push(parsed);
+      if (parsed.setup) {
+        queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+      } else if (parsed.clientContent || parsed.toolResponse) {
+        queueMicrotask(() =>
+          this.emit(
+            'message',
+            JSON.stringify({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: `stuck-${++callIndex}`,
+                    name: 'desktop',
+                    args: { steps: [{ action: 'click', x: callIndex * 20, y: 100 }] },
+                  },
+                ],
+              },
+            }),
+          ),
+        );
+      }
+    }
+    close() {}
+  }
+  const stuck = new GeminiLiveSession(
+    {
+      apiKey: secretKey,
+      model: 'gemini-4-live',
+      captureFrame: async () => ({ image: 'same-frame' }),
+      executeStep: async () => 'clicked',
+    },
+    StuckSocket as never,
+  );
+  t.after(() => stuck.close());
+  const stuckResult = await stuck.ask('click something stuck');
+  assert.match(stuckResult.reply, /did not change for 4 consecutive rounds/);
+  assert.equal(stuckResult.actionsRun, 4);
+  const round2Out = String(
+    (
+      sent[3] as {
+        toolResponse: { functionResponses: Array<{ response: { output?: string } }> };
+      }
+    ).toolResponse.functionResponses[0]?.response.output,
+  );
+  assert.match(round2Out, /Round 2\/24 · Screen: unchanged/);
+  assert.match(round2Out, /Strategy shift/);
+
+  let pingIndex = 0;
+  const pingSteps = [
+    { action: 'click', x: 100, y: 100 },
+    { action: 'click', x: 200, y: 200 },
+  ];
+  class PingPongSocket extends EventEmitter {
+    readyState = 1;
+    constructor(_url: string) {
+      super();
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw: string) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed.setup) {
+        queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+      } else if (parsed.clientContent || parsed.toolResponse) {
+        const next = pingSteps[pingIndex % 2]!;
+        queueMicrotask(() =>
+          this.emit(
+            'message',
+            JSON.stringify({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: `ping-${++pingIndex}`,
+                    name: 'desktop',
+                    args: { steps: [next] },
+                  },
+                ],
+              },
+            }),
+          ),
+        );
+      }
+    }
+    close() {}
+  }
+  const ping = new GeminiLiveSession(
+    {
+      apiKey: secretKey,
+      model: 'gemini-4-live',
+      captureFrame: async () => ({ image: `ping-frame-${pingIndex}` }),
+      executeStep: async () => 'clicked',
+    },
+    PingPongSocket as never,
+  );
+  t.after(() => ping.close());
+  const pingResult = await ping.ask('ping pong');
+  assert.match(pingResult.reply, /A-B action loop/);
+});
+
+test('Nodsky Gemini Live uses magnified bounds for one handle drag then restores full view', async (t) => {
+  const images: string[] = [];
+  const delivered: unknown[] = [];
+  const bounds = { x: -1080, y: 240, width: 720, height: 540 };
+  const region = { action: 'observe', x: 250, y: 200, w: 500, h: 600 };
+  class ZoomSocket extends EventEmitter {
+    readyState = 1;
+    constructor() {
+      super();
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw: string) {
+      const msg = JSON.parse(raw);
+      queueMicrotask(() => {
+        const emit = (p: unknown) => this.emit('message', JSON.stringify(p));
+        if (msg.setup) {
+          emit({ setupComplete: {} });
+          return;
+        }
+        if (msg.toolResponse)
+          images.push(msg.toolResponse.functionResponses[0].parts[0].inlineData.data);
+        const step = [region, { action: 'drag', x: 500, y: 500, toX: 750, toY: 650 }][
+          images.length
+        ];
+        if (!step) {
+          emit({ serverContent: { outputTranscription: { text: 'Resized' }, turnComplete: true } });
+          return;
+        }
+        emit({
+          toolCall: {
+            functionCalls: [
+              { id: 'detail-' + images.length, name: 'desktop', args: { steps: [step] } },
+            ],
+          },
+        });
+        emit({ serverContent: { turnComplete: true } });
+      });
+    }
+    close() {}
+  }
+  const session = new GeminiLiveSession(
+    {
+      apiKey: 'synthetic',
+      model: 'gemini-4-live',
+      captureFrame: async (_signal, selection) =>
+        selection
+          ? { image: 'crop', bounds }
+          : { image: 'full', bounds: { x: -1440, y: 60, width: 1440, height: 900 } },
+      executeStep: async (step, _signal, area) => {
+        if (step.action === 'drag') delivered.push(area);
+        return 'ok';
+      },
+    },
+    ZoomSocket as never,
+  );
+  t.after(() => session.close());
+  await session.ask('Resize the selected rectangle');
+  assert.deepEqual(images, ['crop', 'full']);
+  assert.deepEqual(delivered, [bounds]);
+});
+
+test('Nodsky Gemini Live validates all calls before input and waits for each acknowledgement across calls', async (t) => {
+  const deliveries: string[] = [];
+  const responses: Array<Array<{ id: string; response: { error?: string } }>> = [];
+  const statuses: string[] = [];
+  const click = { action: 'click', x: 50, y: 40 };
+  const press = { action: 'press', text: 'enter' };
+  const rounds = [
+    [[click], [{ action: 'drag' }], [press]],
+    [[{ action: 'open', text: 'Safari' }], [click]],
+    [[click], [press, { action: 'type', text: 'synthetic' }], [click]],
+  ];
+  class OrderedSocket extends EventEmitter {
+    readyState = 1;
+    constructor() {
+      super();
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw: string) {
+      const msg = JSON.parse(raw);
+      queueMicrotask(() => {
+        const emit = (packet: unknown) => this.emit('message', JSON.stringify(packet));
+        if (msg.setup) {
+          emit({ setupComplete: {} });
+          return;
+        }
+        if (msg.toolResponse) responses.push(msg.toolResponse.functionResponses);
+        const calls = rounds[responses.length];
+        if (!calls) {
+          emit({ serverContent: { outputTranscription: { text: 'Stopped' }, turnComplete: true } });
+          return;
+        }
+        emit({
+          toolCall: {
+            functionCalls: calls.map((steps, i) => ({
+              id: responses.length + '-' + i,
+              name: 'desktop',
+              args: { steps },
+            })),
+          },
+        });
+        emit({ serverContent: { turnComplete: true } });
+      });
+    }
+    close() {}
+  }
+  const session = new GeminiLiveSession(
+    {
+      apiKey: 'synthetic',
+      model: 'gemini-4-live',
+      captureFrame: async () => ({ image: 'screen' }),
+      onEvent: (event) => {
+        if (event.type === 'status') statuses.push(event.text);
+      },
+      executeStep: async (step) => {
+        deliveries.push(step.action);
+        if (step.action === 'press') throw new Error('Focus changed');
+        await delay(15);
+        deliveries.push('acknowledged');
+        return 'ok';
+      },
+    },
+    OrderedSocket as never,
+  );
+  t.after(() => session.close());
+  const result = await session.ask('Follow the steps');
+  assert.deepEqual(deliveries, ['click', 'acknowledged', 'press']);
+  assert.deepEqual(
+    responses.map((batch) => batch.map((call) => call.id)),
+    [
+      ['0-0', '0-1', '0-2'],
+      ['1-0', '1-1'],
+      ['2-0', '2-1', '2-2'],
+    ],
+  );
+  assert.deepEqual(
+    responses.map((batch) => batch.map((call) => Boolean(call.response.error))),
+    [
+      [true, true, true],
+      [true, true],
+      [false, true, true],
+    ],
+  );
+  assert.equal(result.actionsRun, 1);
+  assert.equal(result.steps.length, 9);
+  assert.doesNotMatch(JSON.stringify(result.steps), /synthetic/);
+  assert.ok(statuses.some((status) => status.includes('1/4')));
+});
+
+test('Nodsky Gemini Live allows magnified taps, compares full hashes across crop exits, avoids hint floods and resets failed sessions', async (t) => {
+  const bounds = { x: 100, y: 200, width: 400, height: 300 };
+  const full = { x: 0, y: 0, width: 1000, height: 800 };
+  const delivered: Array<{ action: string; area: unknown }> = [];
+  const toolOutputs: string[] = [];
+  const tapSteps = [
+    { action: 'observe', x: 100, y: 250, w: 400, h: 375 },
+    { action: 'click', x: 500, y: 500 },
+  ];
+  class TapCropSocket extends EventEmitter {
+    readyState = 1;
+    constructor() {
+      super();
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw: string) {
+      const msg = JSON.parse(raw);
+      queueMicrotask(() => {
+        const emit = (p: unknown) => this.emit('message', JSON.stringify(p));
+        if (msg.setup) return emit({ setupComplete: {} });
+        if (msg.toolResponse)
+          toolOutputs.push(String(msg.toolResponse.functionResponses[0].response.output ?? ''));
+        const step = tapSteps[toolOutputs.length];
+        if (!step)
+          return emit({
+            serverContent: { outputTranscription: { text: 'Checked' }, turnComplete: true },
+          });
+        emit({
+          toolCall: {
+            functionCalls: [
+              { id: 'tap-' + toolOutputs.length, name: 'desktop', args: { steps: [step] } },
+            ],
+          },
+        });
+        emit({ serverContent: { turnComplete: true } });
+      });
+    }
+    close() {}
+  }
+  const tapSession = new GeminiLiveSession(
+    {
+      apiKey: 'synthetic',
+      model: 'gemini-4-live',
+      captureFrame: async (_signal, region) =>
+        region ? { image: 'crop-img', bounds } : { image: 'same-full-img', bounds: full },
+      executeStep: async (step, _signal, area) => {
+        delivered.push({ action: step.action, area });
+        return 'ok';
+      },
+    },
+    TapCropSocket as never,
+  );
+  t.after(() => tapSession.close());
+  await tapSession.ask('Tap handle precisely');
+  assert.deepEqual(delivered, [
+    { action: 'observe', area: full },
+    { action: 'click', area: bounds },
+  ]);
+  assert.match(toolOutputs[1] ?? '', /returned from magnified view/);
+  assert.match(toolOutputs[1] ?? '', /Screen: unchanged/);
+  assert.equal(tapSession.latestFrame?.image, 'same-full-img');
+  assert.equal(tapSession.latestFrame?.kind, 'full');
+
+  let failSockets = 0;
+  let shouldFail = true;
+  class FailSocket extends EventEmitter {
+    readyState = 1;
+    constructor() {
+      super();
+      failSockets++;
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw: string) {
+      const msg = JSON.parse(raw);
+      queueMicrotask(() => {
+        const emit = (p: unknown) => this.emit('message', JSON.stringify(p));
+        if (msg.setup) return emit({ setupComplete: {} });
+        if (shouldFail) {
+          shouldFail = false;
+          emit({ error: { message: 'Temporary failure' } });
+          return;
+        }
+        emit({ serverContent: { outputTranscription: { text: 'Fresh' }, turnComplete: true } });
+      });
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+  const failSession = new GeminiLiveSession(
+    {
+      apiKey: 'synthetic',
+      model: 'gemini-4-live',
+      captureFrame: async () => ({ image: 'frame-ok', bounds: full }),
+      executeStep: async () => 'ok',
+    },
+    FailSocket as never,
+  );
+  t.after(() => failSession.close());
+  await assert.rejects(failSession.ask('first fails'), /Temporary failure/);
+  assert.equal(failSession.latestFrame, null);
+  await failSession.ask('second starts fresh');
+  assert.equal(failSockets, 2);
+
+  let voiceFrameNum = 0;
+  const voiceSent: Array<Record<string, unknown>> = [];
+  class VoiceDedupSocket extends EventEmitter {
+    readyState = 1;
+    constructor() {
+      super();
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw: string) {
+      const msg = JSON.parse(raw);
+      voiceSent.push(msg);
+      if (msg.setup)
+        queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+    }
+    close() {}
+  }
+  const voiceDedup = new GeminiLiveSession(
+    {
+      apiKey: 'synthetic',
+      model: 'gemini-4-live',
+      handsFree: true,
+      captureFrame: async () => ({ image: 'vframe-' + ++voiceFrameNum, bounds: full }),
+      observeHints: async () => 'Frontmost app: Chrome',
+      executeStep: async () => 'ok',
+    },
+    VoiceDedupSocket as never,
+  );
+  t.after(() => voiceDedup.close());
+  await voiceDedup.startVoice();
+  await delay(1050);
+  const videoFrames = voiceSent.filter(
+    (msg) => (msg.realtimeInput as { video?: unknown } | undefined)?.video,
+  );
+  const contextTurns = voiceSent.filter((msg) => msg.clientContent);
+  assert.ok(videoFrames.length >= 2);
+  assert.equal(contextTurns.length, 1);
+  voiceDedup.stopVoice();
+
+  let failVoiceCapture = false;
+  let staleInputs = 0;
+  const voiceGuardSockets: EventEmitter[] = [];
+  class VoiceGuardSocket extends EventEmitter {
+    readyState = 1;
+    constructor() {
+      super();
+      voiceGuardSockets.push(this);
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw: string) {
+      const msg = JSON.parse(raw);
+      if (msg.setup)
+        queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+    }
+    close() {}
+  }
+  const voiceGuard = new GeminiLiveSession(
+    {
+      apiKey: 'synthetic',
+      model: 'gemini-4-live',
+      handsFree: true,
+      onEvent: (event) => {
+        if (event.type === 'error') errors.push(event.message);
+      },
+      captureFrame: async () => {
+        if (failVoiceCapture) throw new Error('Screen locked');
+        return { image: 'initial', bounds: full };
+      },
+      executeStep: async () => {
+        staleInputs++;
+        return 'should not run';
+      },
+    },
+    VoiceGuardSocket as never,
+  );
+  t.after(() => voiceGuard.close());
+  const errors: string[] = [];
+  await voiceGuard.startVoice();
+  await delay(20);
+  failVoiceCapture = true;
+  voiceGuardSockets[0]!.emit(
+    'message',
+    JSON.stringify({
+      voiceActivity: { type: 'ACTIVITY_END' },
+      serverContent: { inputTranscription: { text: 'click' } },
+      toolCall: {
+        functionCalls: [
+          { id: 'v-fail-1', name: 'desktop', args: { steps: [{ action: 'click', x: 50, y: 50 }] } },
+        ],
+      },
+    }),
+  );
+  await delay(30);
+  assert.equal(staleInputs, 0);
+  assert.ok(errors.some((msg) => /Screen locked/.test(msg)));
+});
+
+test('Nodsky Gemini Decision 2 keeps key in header, fails closed, and enforces Nodsky Live gates with isolated local Brain Graph', async (t) => {
+  const secretKey = 'AIzaSySyntheticDecisionKey00000000000003';
+  const requests: Array<{ url: string; headers: Headers; body: Record<string, unknown> }> = [];
+  let responder: (body: Record<string, unknown>) => Response = () =>
+    new Response(JSON.stringify({ answers: {} }), { status: 200 });
+  const decision = createNodskyDecision({
+    apiKey: secretKey,
+    timeoutMs: 1_000,
+    fetchFn: async (input, init) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      requests.push({ url, headers, body });
+      if (init?.method === 'HEAD') return new Response(null, { status: 200 });
+      return responder(body);
+    },
+  });
+
+  await decision.warm();
+  assert.equal(requests[0]?.url.includes(secretKey), false);
+
+  responder = () =>
+    new Response(
+      JSON.stringify({
+        answers: {
+          approval: {
+            type: 'choice',
+            choice: 'other',
+            probabilities: { approve: 0.25, deny: 0.1, other: 0.65 },
+            confidence: 0.9,
+          },
+        },
+        usage: { total_input_tokens: 120 },
+      }),
+      { status: 200 },
+    );
+  const caveat = await decision.classifyVoiceApproval('delete draft', 'yes, but change it first');
+  assert.equal(caveat.ok, true);
+  assert.equal(caveat.verdict, 'other');
+  assert.equal(requests.at(-1)?.headers.get('x-goog-api-key'), secretKey);
+  assert.equal(requests.at(-1)?.url.includes(secretKey), false);
+  const approvalQ = (requests.at(-1)!.body.questions as Record<string, Record<string, unknown>>)
+    .approval;
+  assert.ok(approvalQ && 'criteria' in approvalQ && !('options' in approvalQ));
+
+  responder = () =>
+    new Response(
+      JSON.stringify({
+        answers: {
+          risk: { type: 'score', score: 0.5, probabilities: [0.5, 0.5], confidence: 0.95 },
+          authorized: { type: 'noul', noul: 0.95, confidence: 0.95 },
+          effect: {
+            type: 'choice',
+            choice: 'write',
+            probabilities: { write: 0.95 },
+            confidence: 0.95,
+          },
+        },
+        usage_metadata: { input_tokens: 90 },
+      }),
+      { status: 200 },
+    );
+  const safeCheck = await decision.assessLiveAction({
+    stepSummary: 'click at (100,200)',
+    ownerWords: 'click save',
+    image: 'aGVsbG8=',
+  });
+  assert.equal(safeCheck.ok, true);
+  assert.equal(safeCheck.decision, 'allow');
+  const assessInput = requests.at(-1)?.body.input as Array<Record<string, unknown>>;
+  assert.equal(assessInput[0]?.type, 'text');
+  assert.deepEqual(assessInput[1], {
+    type: 'image',
+    data: 'aGVsbG8=',
+    mime_type: 'image/jpeg',
+    resolution: 'medium',
+  });
+
+  responder = () =>
+    new Response(
+      JSON.stringify({
+        answers: {
+          risk: { type: 'score', score: 2.0, confidence: 0.95 },
+          authorized: { type: 'noul', noul: 0.95, confidence: 0.95 },
+          effect: {
+            type: 'choice',
+            choice: 'settings',
+            probabilities: { settings: 0.95 },
+            confidence: 0.95,
+          },
+        },
+      }),
+      { status: 200 },
+    );
+  const allowedSetting = await decision.assessLiveAction({
+    stepSummary: 'click Dark Mode toggle',
+    ownerWords: 'turn on dark mode in system settings',
+  });
+  assert.equal(allowedSetting.ok, true);
+  assert.equal(allowedSetting.decision, 'allow');
+
+  responder = () =>
+    new Response(
+      JSON.stringify({
+        answers: {
+          risk: { type: 'score', score: 2.0, confidence: 0.95 },
+          authorized: { type: 'noul', noul: 0.25, confidence: 0.95 },
+          effect: {
+            type: 'choice',
+            choice: 'settings',
+            probabilities: { settings: 0.95 },
+            confidence: 0.95,
+          },
+        },
+      }),
+      { status: 200 },
+    );
+  const unaskedSetting = await decision.assessLiveAction({
+    stepSummary: 'click toggle',
+    ownerWords: 'read this article',
+  });
+  assert.equal(unaskedSetting.ok, true);
+  assert.equal(unaskedSetting.decision, 'confirm');
+
+  responder = () =>
+    new Response(JSON.stringify({ refusal: 'blocked', answers: {} }), { status: 200 });
+  const refused = await decision.assessLiveAction({
+    stepSummary: 'click at (100,200)',
+    ownerWords: 'click save',
+  });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.decision, 'confirm');
+
+  responder = () =>
+    new Response(JSON.stringify({ answers: { risk: { type: 'score', score: 99 } } }), {
+      status: 200,
+    });
+  const outOfRange = await decision.assessLiveAction({
+    stepSummary: 'click at (100,200)',
+    ownerWords: 'click save',
+  });
+  assert.equal(outOfRange.ok, false);
+  assert.equal(outOfRange.decision, 'confirm');
+
+  responder = () => new Response(`error echoing ${secretKey}`, { status: 500 });
+  const serverErr = await decision.assessLiveAction({
+    stepSummary: 'click at (100,200)',
+    ownerWords: 'click save',
+  });
+  assert.equal(serverErr.ok, false);
+  assert.equal(serverErr.decision, 'confirm');
+  assert.equal((serverErr.reason ?? '').includes(secretKey), false);
+
+  responder = () =>
+    new Response(
+      JSON.stringify({
+        answers: {
+          target: {
+            type: 'choice',
+            choice: 'c1',
+            probabilities: { none: 0.05, c0: 0.1, c1: 0.85 },
+            confidence: 0.9,
+          },
+        },
+      }),
+      { status: 200 },
+    );
+  const target = await decision.resolveAxTarget('confirm order', [
+    { role: 'button', name: 'Cancel' },
+    { role: 'button', name: 'Place Order' },
+  ]);
+  assert.equal(target.index, 1);
+
+  const brainRoot = await mkdtemp(join(tmpdir(), 'nodsky-brain-test-'));
+  t.after(() => rm(brainRoot, { recursive: true, force: true }));
+  const brainA = nodskyBrain(brainRoot, 'owner-a');
+  const brainB = nodskyBrain(brainRoot, 'owner-b');
+  assert.equal(cleanBrainLabel('sk-secret1234567890123456789012345'), '');
+  assert.equal(cleanBrainLabel('user@example.com'), '');
+  brainA.recordOutcome({
+    bundle: 'com.google.Chrome',
+    outcome: 'complete',
+    durationMs: 420,
+    actionsRun: 2,
+    quirks: ['lazy_ax_tree'],
+    recipeName: 'open reports tab',
+  });
+  brainA.recordAlias('com.google.Chrome', 'my secret sk-12345678901234567890', 'ignored');
+  brainA.recordAlias('com.google.Chrome', 'gear', 'Settings');
+  for (let i = 0; i < 3; i++) {
+    brainA.recordOutcome({
+      bundle: 'com.google.Chrome',
+      outcome: 'unchanged',
+      durationMs: 300,
+      actionsRun: 1,
+      recipeName: 'stale recipe',
+    });
+  }
+  const snapA = await brainA.list();
+  const snapB = await brainB.list();
+  assert.equal(snapB.nodes.length, 0);
+  assert.ok(snapA.nodes.some((node) => node.label === 'lazy ax tree'));
+  assert.ok(snapA.nodes.every((node) => !node.label.includes('sk-')));
+  const staleNode = snapA.nodes.find((node) => node.label === 'stale recipe');
+  assert.equal(staleNode?.stale, true);
+  const seeded = await brainA.seedCandidates('com.google.Chrome', 'open reports');
+  assert.ok(seeded.recipes.some((recipe) => recipe.summary.includes('open reports tab')));
+  assert.ok(!seeded.recipes.some((recipe) => recipe.summary.includes('stale recipe')));
+  brainA.recordOutcome({
+    bundle: 'com.google.Chrome',
+    outcome: 'cancelled',
+    durationMs: 120,
+    actionsRun: 0,
+  });
+  brainA.recordOutcome({
+    bundle: 'com.apple.Notes',
+    outcome: 'failed',
+    durationMs: 120,
+    actionsRun: 0,
+    quirks: ['overlay_blocked'],
+  });
+  const afterCancel = await brainA.list();
+  assert.ok(!afterCancel.nodes.some((node) => node.label === 'recent cancelled'));
+  const chromeOnly = await brainA.seedCandidates('com.google.Chrome', 'overlay');
+  assert.ok(!chromeOnly.nodes.some((node) => node.summary.includes('com.apple.notes')));
+  const legacyDir = join(brainRoot, 'nodsky-diagnostics');
+  await mkdir(legacyDir, { recursive: true });
+  const legacyHistory = liveHistory(brainRoot, 'legacy-owner');
+  const legacyFile = join(
+    legacyDir,
+    createHash('sha256').update('legacy-owner').digest('hex') + '.json',
+  );
+  await writeFile(
+    legacyFile,
+    JSON.stringify([
+      {
+        started: new Date().toISOString(),
+        model: 'gemini-4-live',
+        mode: 'voice',
+        durationMs: 100,
+        outcome: 'unverified',
+        truncated: false,
+        events: [{ atMs: 10, round: 1, event: 'capture', view: 'full' }],
+      },
+    ]),
+  );
+  legacyHistory.save({
+    started: new Date().toISOString(),
+    model: 'gemini-4-live',
+    mode: 'typed',
+    durationMs: 50,
+    outcome: 'complete',
+    truncated: false,
+    events: [{ atMs: 5, round: 0, event: 'connected' }],
+  });
+  assert.equal((await legacyHistory.list()).length, 1);
+  const working = new LiveWorkingGraph();
+  working.appendTyped('rm -rf /tmp/x');
+  assert.equal(working.typedLine, 'rm -rf /tmp/x');
+  working.clear();
+  assert.equal(working.typedLine, '');
+
+  class GateSocket extends EventEmitter {
+    readyState = 1;
+    constructor(_url: string) {
+      super();
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw: string) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed.setup) {
+        queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+      }
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  const sockets: GateSocket[] = [];
+  class TrackedGateSocket extends GateSocket {
+    constructor(url: string) {
+      super(url);
+      sockets.push(this);
+    }
+  }
+
+  const traces: Array<ReturnType<typeof liveTrace.parse>> = [];
+  const executions: Array<{ action: string; requireConfirm?: boolean; axOnly?: boolean }> = [];
+  const previews: Array<string | null> = [];
+  const typedLineSeen: string[] = [];
+  let frameSeq = 0;
+
+  responder = (body) => {
+    const q = body.questions as Record<string, unknown>;
+    const inputText = JSON.stringify(body.input ?? []);
+    if (inputText.includes('pending typed line buffer:')) {
+      typedLineSeen.push(inputText);
+    }
+    if (q.addressed_to_agent && q.intent_complete) {
+      return new Response(
+        JSON.stringify({
+          answers: {
+            addressed_to_agent: { type: 'noul', noul: 0.92, confidence: 0.95 },
+            intent_complete: { type: 'noul', noul: 0.9, confidence: 0.95 },
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    if (q.addressed_to_agent) {
+      return new Response(
+        JSON.stringify({
+          answers: {
+            addressed_to_agent: { type: 'noul', noul: 0.95, confidence: 0.95 },
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    if (q.risk && q.authorized && q.effect) {
+      const risky = inputText.includes('rm -rf');
+      return new Response(
+        JSON.stringify({
+          answers: {
+            risk: { type: 'score', score: risky ? 4 : 0.2, confidence: 0.95 },
+            authorized: { type: 'noul', noul: risky ? 0.1 : 0.96, confidence: 0.95 },
+            effect: {
+              type: 'choice',
+              choice: risky ? 'delete' : 'prepare',
+              probabilities: risky ? { delete: 0.99 } : { prepare: 0.96 },
+              confidence: 0.95,
+            },
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    if (q.step_done) {
+      return new Response(
+        JSON.stringify({
+          answers: {
+            step_done: { type: 'noul', noul: 0.94, confidence: 0.92 },
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    if (q.best_recipe || q.n0) {
+      const answers: Record<string, unknown> = {};
+      for (const id of Object.keys(q)) {
+        answers[id] = id.startsWith('n')
+          ? { type: 'noul', noul: 0.8, confidence: 0.9 }
+          : {
+              type: 'choice',
+              choice: 'none',
+              probabilities: { none: 0.9 },
+              confidence: 0.9,
+            };
+      }
+      return new Response(JSON.stringify({ answers }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ answers: {} }), { status: 500 });
+  };
+
+  let captures = 0;
+  const session = new GeminiLiveSession(
+    {
+      apiKey: secretKey,
+      model: 'gemini-4-live',
+      handsFree: true,
+      decision,
+      brain: brainA,
+      onTrace: (record) => traces.push(liveTrace.parse(record)),
+      onPreview: (step) => previews.push(step ? step.action : null),
+      captureFrame: async () => {
+        captures++;
+        return {
+          image: `frame-${++frameSeq}`,
+          bounds: { x: 0, y: 0, width: 1000, height: 800 },
+          frontmost: {
+            pid: 42,
+            bundle: 'com.google.Chrome',
+            app: 'Google Chrome',
+            focusedRole: 'textfield',
+          },
+          windowCount: 1,
+        };
+      },
+      observeHints: async () => 'Controls: [["button","Open",100,100]]',
+      executeStep: async (step, _signal, _bounds, opts) => {
+        executions.push({
+          action: step.action,
+          requireConfirm: opts?.requireConfirm,
+          axOnly: opts?.axOnly,
+        });
+        return 'ok';
+      },
+    },
+    TrackedGateSocket as never,
+  );
+  t.after(() => session.close());
+
+  await session.startVoice();
+  await delay(10);
+  const capturesBeforePartial = captures;
+  sockets[0]!.emit(
+    'message',
+    JSON.stringify({
+      serverContent: { inputTranscription: { text: 'open the reports tab now' } },
+    }),
+  );
+  await delay(25);
+  assert.ok(captures > capturesBeforePartial);
+
+  sockets[0]!.emit(
+    'message',
+    JSON.stringify({
+      toolCall: {
+        functionCalls: [
+          {
+            id: 'premature-1',
+            name: 'desktop',
+            args: { steps: [{ action: 'click', x: 100, y: 100 }] },
+          },
+        ],
+      },
+    }),
+  );
+  await delay(20);
+  assert.equal(executions.length, 0);
+
+  sockets[0]!.emit(
+    'message',
+    JSON.stringify({
+      voiceActivity: { type: 'ACTIVITY_END' },
+      serverContent: { inputTranscription: { text: 'open the reports tab now' } },
+    }),
+  );
+  await delay(20);
+
+  sockets[0]!.emit(
+    'message',
+    JSON.stringify({
+      toolCall: {
+        functionCalls: [
+          {
+            id: 'typed-line-1',
+            name: 'desktop',
+            args: {
+              steps: [
+                { action: 'type', text: 'rm -rf /tmp/demo' },
+                { action: 'press', text: 'enter' },
+              ],
+            },
+          },
+        ],
+      },
+    }),
+  );
+  await delay(80);
+  assert.equal(executions[0]?.action, 'type');
+  assert.equal(executions[0]?.axOnly, true);
+  assert.equal(executions[1]?.action, 'press');
+  assert.equal(executions[1]?.requireConfirm, true);
+  assert.ok(typedLineSeen.some((entry) => entry.includes('rm -rf /tmp/demo')));
+
+  sockets[0]!.emit(
+    'message',
+    JSON.stringify({
+      toolCall: {
+        functionCalls: [
+          {
+            id: 'after-done-1',
+            name: 'desktop',
+            args: { steps: [{ action: 'click', x: 200, y: 200 }] },
+          },
+        ],
+      },
+    }),
+  );
+  await delay(30);
+  assert.equal(executions.length, 2);
+  assert.ok(
+    traces.some((trace) =>
+      trace.events.some(
+        (ev) => ev.event === 'decision' && ev.stage === 'done' && ev.decision === 'done',
+      ),
+    ),
+  );
+  assert.ok(previews.includes(null));
+});
+
+test('Nodsky resolver, active anchor, proximity repeat guard, and changedRect unchanged detection work accurately', async (t) => {
+  const controls = [
+    { role: 'button', name: 'Alice Profile', x: 200, y: 400, w: 80, h: 80 },
+    { role: 'button', name: 'Bob Profile', x: 500, y: 402, w: 80, h: 80 },
+    { role: 'button', name: 'Work Profile', x: 800, y: 401, w: 80, h: 80 },
+    { role: 'searchfield', name: 'Search web', x: 400, y: 80, w: 300, h: 32 },
+  ];
+  assert.equal(matchAxControl('3rd profile', controls)?.control.name, 'Work Profile');
+  assert.equal(matchAxControl('first profile', controls)?.control.name, 'Alice Profile');
+  assert.equal(matchAxControl('search bar', controls)?.control.name, 'Search web');
+  assert.equal(matchAxControl('pro', controls), null);
+  assert.equal(
+    matchAxControl('close', [
+      { role: 'button', name: 'Close Tab', x: 100, y: 20, w: 20, h: 20 },
+      { role: 'button', name: 'Close Window', x: 20, y: 20, w: 20, h: 20 },
+    ])?.ambiguous,
+    true,
+  );
+
+  assert.equal(
+    validateGeminiSteps([{ action: 'click', target: '3rd profile' }])[0]?.target,
+    '3rd profile',
+  );
+  assert.equal(
+    validateGeminiSteps([{ action: 'drag', target: 'Alice Profile', toTarget: 'Work Profile' }])[0]
+      ?.toTarget,
+    'Work Profile',
+  );
+
+  const clientTurns: string[] = [];
+  const executedSteps: Array<{ action: string; x?: number; y?: number }> = [];
+  const toolOutputs: string[] = [];
+  let frameN = 0;
+
+  class AccuracySocket extends EventEmitter {
+    readyState = 1;
+    constructor(_url: string) {
+      super();
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw: string) {
+      const msg = JSON.parse(raw) as {
+        setup?: unknown;
+        clientContent?: { turns?: Array<{ parts?: Array<{ text?: string }> }> };
+        toolResponse?: {
+          functionResponses?: Array<{ response?: { output?: string; screen?: string } }>;
+        };
+      };
+      if (msg.setup) {
+        queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+        return;
+      }
+      if (msg.clientContent) {
+        const text = (msg.clientContent.turns?.[0]?.parts ?? [])
+          .map((part) => part.text ?? '')
+          .join('\n');
+        clientTurns.push(text);
+        if (clientTurns.length === 1) {
+          queueMicrotask(() =>
+            this.emit(
+              'message',
+              JSON.stringify({
+                serverContent: {
+                  outputTranscription: { text: 'Opened Chrome.' },
+                  turnComplete: true,
+                },
+              }),
+            ),
+          );
+          return;
+        }
+        queueMicrotask(() =>
+          this.emit(
+            'message',
+            JSON.stringify({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: 'acc-1',
+                    name: 'desktop',
+                    args: { steps: [{ action: 'click', target: '3rd profile' }] },
+                  },
+                ],
+              },
+            }),
+          ),
+        );
+        return;
+      }
+      if (msg.toolResponse) {
+        const resp = msg.toolResponse.functionResponses?.[0]?.response;
+        toolOutputs.push(String(resp?.output ?? '') + '::' + String(resp?.screen ?? ''));
+        if (toolOutputs.length === 1) {
+          queueMicrotask(() =>
+            this.emit(
+              'message',
+              JSON.stringify({
+                toolCall: {
+                  functionCalls: [
+                    {
+                      id: 'acc-2',
+                      name: 'desktop',
+                      args: { steps: [{ action: 'click', x: 412, y: 510 }] },
+                    },
+                  ],
+                },
+              }),
+            ),
+          );
+          return;
+        }
+        if (toolOutputs.length === 2) {
+          queueMicrotask(() =>
+            this.emit(
+              'message',
+              JSON.stringify({
+                toolCall: {
+                  functionCalls: [
+                    {
+                      id: 'acc-3',
+                      name: 'desktop',
+                      args: { steps: [{ action: 'click', x: 418, y: 505 }] },
+                    },
+                  ],
+                },
+              }),
+            ),
+          );
+          return;
+        }
+        queueMicrotask(() =>
+          this.emit(
+            'message',
+            JSON.stringify({
+              serverContent: { outputTranscription: { text: 'Done.' }, turnComplete: true },
+            }),
+          ),
+        );
+      }
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  const session = new GeminiLiveSession(
+    {
+      apiKey: 'synthetic-key',
+      model: 'gemini-4-live',
+      captureFrame: async () => ({
+        image: `recompressed-${++frameN}`,
+        bounds: { x: 0, y: 0, width: 1000, height: 800 },
+        frontmost: {
+          pid: 42,
+          bundle: 'com.google.Chrome',
+          app: 'Google Chrome',
+          windowTitle: "Who's using Chrome?",
+        },
+        changedRect: frameN === 1 ? undefined : null,
+      }),
+      observeHints: async (_signal, _bounds, _frontmost, _openApps, _trace, setControls) => {
+        setControls?.(controls);
+        return 'Controls ready';
+      },
+      executeStep: async (step) => {
+        executedSteps.push({ action: step.action, x: step.x, y: step.y });
+        return 'ok';
+      },
+    },
+    AccuracySocket as never,
+  );
+  t.after(() => session.close());
+
+  await session.ask('open chrome');
+  const second = await session.ask('open 3rd profile');
+  assert.equal(second.reply, 'Done.');
+  assert.ok(clientTurns[1]?.includes('Active app: Google Chrome (com.google.Chrome)'));
+  assert.deepEqual(executedSteps[0], { action: 'click', x: 800, y: 401 });
+  assert.equal(executedSteps.length, 2);
+  assert.ok(toolOutputs[0]?.includes('::unchanged'));
+  assert.ok(toolOutputs[2]?.includes('Repeated click near the same spot'));
+});
+
+test('Nodsky step-verified agent isolates throwaway scratchpads, enforces granularity, verifies independently, and checks fields deterministically', async (t) => {
+  assert.equal(decisionErrorReason('HTTP 403:PERMISSION_DENIED'), 'permission');
+  assert.equal(decisionErrorReason('HTTP 400:INVALID_ARGUMENT'), 'validation');
+  assert.equal(decisionErrorReason('HTTP 429:RESOURCE_EXHAUSTED'), 'limit');
+  assert.equal(decisionErrorReason('HTTP 503:UNAVAILABLE'), 'connection');
+  assert.equal(decisionErrorReason('HTTP 404:NOT_FOUND'), 'failed');
+  assert.equal(decisionErrorReason('timeout'), 'timeout');
+
+  assert.equal(checkStepGranularity([{ action: 'click' }, { action: 'type' }]).ok, true);
+  assert.equal(
+    checkStepGranularity([{ action: 'open' }, { action: 'click' }, { action: 'type' }]).ok,
+    false,
+  );
+  assert.equal(validateStepMeta(undefined).ok, false);
+  const ledger = new StepLedger();
+  ledger.start('Send email to John');
+  assert.equal(
+    ledger.commit('clicked profile 3', 'Chrome profile 3 is active').fact,
+    'Chrome profile 3 is active',
+  );
+  assert.equal(ledger.format().includes('clicked'), false);
+  assert.deepEqual(parseVerifierReply('{"pass":true,"fact":"Inbox is visible"}'), {
+    pass: true,
+    fact: 'Inbox is visible',
+  });
+  assert.equal(parseVerifierReply('looks good maybe'), null);
+
+  const actorSetups: Array<{ handle?: string; tools: string[] }> = [];
+  const actorPrompts: string[] = [];
+  const verifierSetups: Array<{ tools: number; handle?: string }> = [];
+  const verifierPrompts: string[] = [];
+  const verifyEvents: Array<{ decision?: string; reason?: string }> = [];
+  const ledgerSnapshots: Array<Array<{ index: number; fact: string }>> = [];
+  let actorSeq = 0;
+  let fieldCheckCount = 0;
+  let fieldMatches = false;
+  let frameSeq = 0;
+
+  class StepSocket {
+    readyState = 1;
+    private listeners = new Map<string, Array<(event: unknown) => void>>();
+    private isVerifier = false;
+    constructor(_url: string) {
+      queueMicrotask(() => this.emit('open', {}));
+    }
+    addEventListener(type: string, fn: (event: unknown) => void) {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    private emit(type: string, payload: unknown) {
+      for (const fn of this.listeners.get(type) ?? []) fn(payload);
+    }
+    send(raw: string) {
+      const msg = JSON.parse(raw) as {
+        setup?: {
+          sessionResumption?: { handle?: string };
+          tools?: Array<{ functionDeclarations?: Array<{ name: string }> }>;
+        };
+        toolResponse?: {
+          functionResponses: Array<{
+            name: string;
+            response: { found: boolean; target: string };
+            parts: Array<{ inlineData: { data: string } }>;
+          }>;
+        };
+        clientContent?: { turns?: Array<{ parts?: Array<{ text?: string }> }> };
+      };
+      if (msg.setup) {
+        const tools = msg.setup.tools?.[0]?.functionDeclarations?.map((item) => item.name) ?? [];
+        this.isVerifier = tools.length === 0;
+        if (this.isVerifier) {
+          verifierSetups.push({
+            tools: tools.length,
+            handle: msg.setup.sessionResumption?.handle,
+          });
+        } else {
+          actorSetups.push({
+            handle: msg.setup.sessionResumption?.handle,
+            tools,
+          });
+        }
+        queueMicrotask(() => this.emit('message', { data: JSON.stringify({ setupComplete: {} }) }));
+        return;
+      }
+      if (msg.toolResponse) {
+        const lookup = msg.toolResponse.functionResponses[0]!;
+        assert.equal(lookup.name, 'find');
+        assert.equal(lookup.response.found, true);
+        assert.equal(lookup.response.target, '#2');
+        assert.equal(lookup.parts[0]!.inlineData.data, 'step-frame-' + frameSeq);
+        assert.doesNotMatch(raw, /chosen/);
+      }
+      if (!msg.clientContent && !msg.toolResponse) return;
+      const text = (msg.clientContent?.turns?.[0]?.parts ?? [])
+        .map((part) => part.text ?? '')
+        .join('\n');
+      if (this.isVerifier) {
+        verifierPrompts.push(text);
+        const pass = text.includes('profile 3') || text.includes('Gmail inbox');
+        queueMicrotask(() =>
+          this.emit('message', {
+            data: JSON.stringify({
+              serverContent: {
+                outputTranscription: {
+                  text: pass
+                    ? JSON.stringify({
+                        pass: true,
+                        fact:
+                          verifierPrompts.length === 1
+                            ? 'To = john@acme.com'
+                            : 'Chrome profile 3 active and To set',
+                      })
+                    : '{"pass":false,"reason":"Still on profile picker"}',
+                },
+                turnComplete: true,
+              },
+            }),
+          }),
+        );
+        return;
+      }
+      if (!msg.toolResponse && actorSeq === 1) {
+        actorPrompts.push(text);
+        queueMicrotask(() =>
+          this.emit('message', {
+            data: JSON.stringify({
+              toolCall: {
+                functionCalls: [{ id: 'lookup', name: 'find', args: { target: 'first To field' } }],
+              },
+            }),
+          }),
+        );
+        return;
+      }
+      if (!msg.toolResponse) actorPrompts.push(text);
+      const stepNo = ++actorSeq;
+      queueMicrotask(() => {
+        if (stepNo === 1) {
+          this.emit('message', {
+            data: JSON.stringify({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: 'sv-1',
+                    name: 'desktop',
+                    args: {
+                      step: {
+                        instruction: 'Open Chrome and enter recipient',
+                        postcondition: 'Chrome open and To filled',
+                        fact: 'Chrome open',
+                      },
+                      steps: [
+                        { action: 'open', text: 'Chrome' },
+                        { action: 'click', x: 100, y: 100 },
+                        { action: 'type', text: 'john@acme.com' },
+                      ],
+                    },
+                  },
+                ],
+              },
+            }),
+          });
+        } else if (stepNo === 2) {
+          this.emit('message', {
+            data: JSON.stringify({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: 'sv-2',
+                    name: 'desktop',
+                    args: {
+                      step: {
+                        instruction: 'Enter recipient',
+                        postcondition: 'To field value == john@acme.com',
+                        fact: 'To = john@acme.com',
+                        expectedFieldValue: 'john@acme.com',
+                      },
+                      steps: [
+                        { action: 'click', target: '#2' },
+                        { action: 'type', text: 'john@acme.com' },
+                      ],
+                    },
+                  },
+                ],
+              },
+            }),
+          });
+        } else if (stepNo === 3) {
+          fieldMatches = true;
+          this.emit('message', {
+            data: JSON.stringify({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: 'sv-3',
+                    name: 'desktop',
+                    args: {
+                      step: {
+                        instruction: 'Enter recipient',
+                        postcondition: 'To field value == john@acme.com',
+                        fact: 'To = john@acme.com',
+                        expectedFieldValue: 'john@acme.com',
+                      },
+                      steps: [
+                        { action: 'click', x: 210, y: 200 },
+                        { action: 'type', text: 'john@acme.com' },
+                      ],
+                    },
+                  },
+                ],
+              },
+            }),
+          });
+        } else if (stepNo === 4) {
+          this.emit('message', {
+            data: JSON.stringify({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: 'sv-4',
+                    name: 'finish',
+                    args: {
+                      postcondition: 'A window exists',
+                      fact: 'Gmail ready on profile 3',
+                      summary: 'Profile 3 is active with recipient filled.',
+                    },
+                  },
+                ],
+              },
+            }),
+          });
+        }
+      });
+    }
+    close() {
+      this.readyState = 3;
+      this.emit('close', { code: 1000 });
+    }
+  }
+
+  let decisionCalls = 0;
+  const decision = createNodskyDecision({
+    apiKey: 'synthetic-step-key',
+    fetchFn: async (_input, init) => {
+      if (init?.method === 'POST') decisionCalls++;
+      return new Response(JSON.stringify({ error: { status: 'NOT_FOUND' } }), { status: 404 });
+    },
+  });
+
+  const bindings: string[] = [];
+  const session = new GeminiLiveSession(
+    {
+      apiKey: 'synthetic-step-key',
+      model: 'gemini-4-live',
+      stepVerified: true,
+      maxStepRetries: 2,
+      decision,
+      gateActions: false,
+      onTrace: (trace) => {
+        for (const ev of trace.events) {
+          if (ev.event === 'verify') {
+            verifyEvents.push({ decision: ev.decision, reason: ev.reason });
+          }
+        }
+      },
+      onEvent: (event) => {
+        if (event.type === 'ledger') ledgerSnapshots.push(event.entries);
+      },
+      checkField: async () => {
+        fieldCheckCount++;
+        return {
+          checked: true,
+          match: fieldMatches,
+          empty: !fieldMatches,
+          actualLength: fieldMatches ? 13 : 0,
+          role: 'textfield',
+          label: 'To',
+        };
+      },
+      captureFrame: async () => ({
+        image: `step-frame-${++frameSeq}`,
+        bounds: { x: 0, y: 0, width: 1000, height: 800 },
+        frontmost: {
+          pid: 55,
+          bundle: 'com.google.Chrome',
+          app: 'Google Chrome',
+          windowTitle: 'Profile 3',
+        },
+      }),
+      observeHints: async (_signal, _bounds, _front, _apps, _trace, setControls) => {
+        setControls?.([
+          { role: 'textfield', name: 'To', x: 500, y: 500, binding: 'other' },
+          { role: 'textfield', name: 'To', x: 200, y: 200, binding: 'chosen' },
+        ]);
+        return 'Frontmost app: Google Chrome (com.google.Chrome)';
+      },
+      executeStep: async (step, _signal, _bounds, opts) => {
+        if (step.action === 'click' && opts?.binding) bindings.push(opts.binding);
+        return 'ok';
+      },
+    },
+    StepSocket as never,
+  );
+  t.after(() => session.close());
+
+  const result = await session.ask('Open Chrome profile 3 and set To to john@acme.com');
+  assert.deepEqual(bindings, ['chosen']);
+  assert.equal(result.verified, true);
+  assert.equal(actorSetups.length, 4);
+  assert.ok(actorSetups.every((setup) => setup.handle === undefined));
+  assert.ok(
+    actorSetups.every((setup) => setup.tools.includes('desktop') && setup.tools.includes('finish')),
+  );
+  assert.ok(actorPrompts[1]?.includes('RETRY DELTA (attempt 2/3):'));
+  assert.ok(actorPrompts[1]?.includes('Execute only ONE state change'));
+  assert.ok(actorPrompts[2]?.includes('Focused field value did not match'));
+  assert.equal(actorPrompts[2]?.includes('sv-1'), false);
+  assert.equal(actorPrompts[3]?.includes('sv-2'), false);
+  assert.ok(actorPrompts[3]?.includes('1. To = john@acme.com'));
+  assert.equal(fieldCheckCount, 2);
+  assert.equal(verifierSetups.length, 2);
+  assert.match(verifierPrompts.at(-1)!, /Open Chrome profile 3 and set To to john@acme.com/);
+  assert.match(verifierPrompts.at(-1)!, /To = john@acme.com/);
+  assert.doesNotMatch(verifierPrompts.at(-1)!, /A window exists/);
+  assert.equal(verifierSetups[0]?.tools, 0);
+  assert.equal(verifierSetups[0]?.handle, undefined);
+  assert.equal(verifierPrompts[0]?.includes('sv-3'), false);
+  assert.equal(verifierPrompts[0]?.includes('RETRY DELTA'), false);
+  assert.equal(decisionCalls, 1);
+  assert.ok(verifyEvents.some((ev) => ev.decision === 'skip' && ev.reason === 'unverified'));
+  assert.ok(verifyEvents.some((ev) => ev.decision === 'allow'));
+  assert.equal(result.ledger?.length, 2);
+  assert.ok((ledgerSnapshots.at(-1)?.length ?? 0) >= 2);
+});
+
+test('Nodsky visual lookup uses an independent image request and rejects stale targets', async (t) => {
+  let sent = 0;
+  let x = 312;
+  const ground = googleGrounding(async (url, init) => {
+    sent++;
+    const body = String(init?.body);
+    assert.equal(new Headers(init?.headers).get('x-goog-api-key'), 'synthetic-only');
+    assert.doesNotMatch(String(url) + body, /synthetic-only|old task/);
+    assert.equal(JSON.parse(body).contents[0].parts[0].inlineData.data, 'synthetic-frame');
+    return Response.json({
+      candidates: [
+        {
+          finishReason: 'STOP',
+          content: { parts: [{ text: JSON.stringify({ found: true, x, y: 420 }) }] },
+        },
+      ],
+    });
+  });
+  const taps: unknown[] = [];
+  for (const stale of [false, true]) {
+    let proposed = false;
+    class Socket extends EventEmitter {
+      readyState = 1;
+      constructor() {
+        super();
+        queueMicrotask(() => this.emit('open'));
+      }
+      send(raw: string) {
+        const data = JSON.parse(raw);
+        const emit = (packet: unknown) =>
+          queueMicrotask(() => this.emit('message', JSON.stringify(packet)));
+        if (data.setup) {
+          emit({ setupComplete: {} });
+          return;
+        }
+        if (data.clientContent) {
+          if (proposed) {
+            emit({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: 'finish',
+                    name: 'finish',
+                    args: {
+                      fact: 'No change',
+                      postcondition: 'target visible',
+                      summary: 'Stopped',
+                    },
+                  },
+                ],
+              },
+            });
+            return;
+          }
+          emit({
+            toolCall: {
+              functionCalls: [{ id: 'lookup', name: 'find', args: { target: 'blue circle' } }],
+            },
+          });
+        } else if (data.toolResponse) {
+          const result = data.toolResponse.functionResponses[0].response;
+          assert.equal(result.target, '@visual');
+          assert.deepEqual(result.point, { x: 312, y: 420 });
+          proposed = true;
+          emit({
+            toolCall: {
+              functionCalls: [
+                {
+                  id: 'act',
+                  name: 'desktop',
+                  args: {
+                    step: {
+                      instruction: 'Select',
+                      postcondition: 'Circle selected',
+                      fact: 'Circle selected',
+                      done: true,
+                    },
+                    steps: [{ action: 'click', target: result.target }],
+                  },
+                },
+              ],
+            },
+          });
+        }
+      }
+      close() {}
+    }
+    const session = new GeminiLiveSession(
+      {
+        apiKey: 'synthetic-only',
+        ground,
+        stepVerified: true,
+        timeoutMs: 2000,
+        captureFrame: async () => ({
+          image: stale && proposed ? 'different' : 'synthetic-frame',
+          bounds: { x: 0, y: 0, width: 1000, height: 800 },
+        }),
+        executeStep: async (step) => {
+          taps.push([step.x, step.y]);
+          return 'acknowledged';
+        },
+        verifyPostcondition: async () => ({
+          pass: true,
+          fact: 'Circle selected',
+          source: 'local',
+          durationMs: 1,
+        }),
+      },
+      Socket as never,
+    );
+    t.after(() => session.close());
+    const task = new NodskyBackground();
+    let finish!: () => void;
+    const completed = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    task.start(() => session.ask('Circle selected').finally(finish), String);
+    assert.equal(task.running, true);
+    await completed;
+    await delay(0);
+    assert.equal(task.status.state, 'verified');
+  }
+  assert.equal(sent, 2);
+  assert.deepEqual(taps, [[312, 420]]);
+  x = 1001;
+  await assert.rejects(
+    ground('synthetic-only', 'blue circle', 'synthetic-frame', new AbortController().signal),
+    /coordinates/,
+  );
+});
+
+test('Nodsky background delegation survives HTTP completion, excludes competing input and fences stop during startup', async (t) => {
+  const app = Fastify();
+  const ops: string[] = [];
+  let resume!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  const service = createNodskyLive({
+    ownerId: 'synthetic',
+    pool: {
+      query: async () => ({ rows: [{ computer_use: true, computer_keep_out: [] }] }),
+    } as never,
+    googleApiKey: async () => 'offline-synthetic',
+    desktop: {
+      request: async (req) => {
+        ops.push(req.op);
+        if (req.op === 'live_begin') {
+          await gate;
+          return { watching: true };
+        }
+        return {};
+      },
+    },
+  });
+  service.registerRoutes(app);
+  t.after(async () => {
+    service.close();
+    await app.close();
+  });
+  const post = () =>
+    app.inject({
+      method: 'POST',
+      url: '/api/nodsky/live',
+      payload: { text: 'Synthetic goal', background: true },
+    });
+  const start = await post();
+  assert.equal(start.statusCode, 202);
+  assert.equal((await app.inject('/api/nodsky/live/task')).json().state, 'running');
+  assert.equal((await post()).statusCode, 409);
+  await app.inject({ method: 'POST', url: '/api/nodsky/live/stop', payload: {} });
+  resume();
+  await delay(10);
+  assert.equal((await app.inject('/api/nodsky/live/task')).json().state, 'stopped');
+  assert.deepEqual(
+    ops.filter((op) => op !== 'live_preview'),
+    ['live_begin', 'cancel', 'live_end'],
+  );
+});
+
+test('Nodsky checks wallpaper locally and never replays an uncertain change', async (t) => {
+  let attempts = 0;
+  const session = new GeminiLiveSession(
+    {
+      apiKey: 'synthetic',
+      stepVerified: true,
+      wallpaper: async () => {
+        if (++attempts === 1) return 'different';
+        throw new Error('Readback failed');
+      },
+      captureFrame: async () => {
+        throw new Error('Unexpected screen capture');
+      },
+      executeStep: async () => {
+        throw new Error('Unexpected desktop input');
+      },
+    },
+    function unexpectedSocket() {
+      throw new Error('Unexpected model connection');
+    } as never,
+  );
+  t.after(() => session.close());
+  const check = await session.ask('Is my latest downloaded image my wallpaper?');
+  assert.equal(check.verified, true);
+  assert.equal(check.actionsRun, 0);
+  await assert.rejects(
+    session.ask('Make my recent downloaded picture my wallpaper'),
+    /Readback failed/,
+  );
+  assert.equal(attempts, 2);
+  const { wallpaperMode } = await import('../src/shared/nodsky-rules.mjs');
+  for (const words of [
+    'Never set my latest downloaded picture as wallpaper',
+    'Set my latest downloaded photo as wallpaper and delete it',
+    'Explain how to set my latest downloaded picture as wallpaper',
+  ])
+    assert.equal(wallpaperMode(words), undefined);
 });

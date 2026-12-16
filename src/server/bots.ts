@@ -86,6 +86,8 @@ export function createBots(options: {
   pool: Pool;
   ownerId: string;
   validateModel?: (choice: ModelSelection) => void;
+  validateNodskyModel?: (choice: ModelSelection) => void;
+  nodskyModel?: (preferred?: ModelSelection | null) => ModelSelection;
   nodModel?: () => ModelSelection | null;
   clearBrowser?: (id: string) => Promise<unknown>;
   removeSchedule?: (id: string) => Promise<unknown>;
@@ -101,6 +103,7 @@ export function createBots(options: {
       job: string;
       instructions: string;
       avatar: string;
+      nodsky: boolean;
       model: ModelSelection;
       created_at: Date;
       status: string | null;
@@ -111,7 +114,7 @@ export function createBots(options: {
       latest_id: string | null;
       latest_at: Date | null;
     }>(
-      `SELECT b.id,b.name,b.job,b.instructions,b.avatar,b.model,b.created_at,t.status,q.text AS question,
+      `SELECT b.id,b.name,b.job,b.instructions,b.avatar,b.nodsky,b.model,b.created_at,t.status,q.text AS question,
          last.role AS last_role,last.text AS last_text,last.created_at AS last_at,latest.id AS latest_id,latest.created_at AS latest_at
        FROM bots b
        LEFT JOIN LATERAL (SELECT u.id,u.status FROM turns u WHERE u.owner_id=b.owner_id AND u.bot_id=b.id
@@ -137,6 +140,7 @@ export function createBots(options: {
         job: row.job,
         instructions: row.instructions,
         avatar: row.avatar,
+        ...(row.nodsky ? { nodsky: true } : {}),
         model: row.model,
         createdAt: row.created_at.toISOString(),
         status,
@@ -261,13 +265,19 @@ export function createBots(options: {
 
   async function update(client: PoolClient, id: string, change: BotChange) {
     const current = await client.query(
-      'SELECT 1 FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL FOR UPDATE',
+      'SELECT nodsky FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL FOR UPDATE',
       [id, ownerId],
     );
     if (!current.rowCount) throw failure('This bot was removed.', 404);
+    if (current.rows[0].nodsky && change.name !== undefined)
+      throw failure('Nodsky keeps its own name.', 409);
     const name = change.name === undefined ? undefined : await freeName(client, change.name, id);
     if (change.avatar) await keepAvatar(client, change.avatar);
-    if (change.model) checkModel(change.model);
+    if (change.model) {
+      if (current.rows[0].nodsky && options.validateNodskyModel)
+        options.validateNodskyModel(change.model);
+      else checkModel(change.model);
+    }
     await client.query(
       `UPDATE bots SET name=COALESCE($3,name),job=COALESCE($4,job),instructions=COALESCE($5,instructions),
          avatar=COALESCE($6,avatar),model=COALESCE($7::jsonb,model),updated_at=now()
@@ -336,6 +346,36 @@ export function createBots(options: {
   }
 
   function registerRoutes(app: FastifyInstance) {
+    app.post('/api/nodsky', async () => {
+      const id = await transaction(async (client) => {
+        await lockThread(client, ownerId);
+        const existing = (
+          await client.query<{ id: string; model: ModelSelection | null }>(
+            'SELECT id,model FROM bots WHERE owner_id=$1 AND nodsky AND archived_at IS NULL',
+            [ownerId],
+          )
+        ).rows[0];
+        const model = options.nodskyModel?.(existing?.model);
+        if (!model) throw failure('Connect ChatGPT in Models to use Nodsky.', 409);
+        const id =
+          existing?.id ??
+          (await create(client, {
+            name: 'Nodsky',
+            model,
+            avatar: '🌌',
+            job: 'Desktop and browser automation',
+            greeting: 'What should I automate? Tell me the app, the outcome and where to stop.',
+          }));
+        await client.query('UPDATE bots SET nodsky=true, model=$3 WHERE id=$1 AND owner_id=$2', [
+          id,
+          ownerId,
+          JSON.stringify(model),
+        ]);
+        return id;
+      }, pool);
+      refresh();
+      return get(pool, id);
+    });
     app.post('/api/bots', async (request) => {
       const profile = z
         .object({

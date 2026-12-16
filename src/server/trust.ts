@@ -1,3 +1,4 @@
+import { wallpaperMode } from '../shared/nodsky-rules.mjs';
 import { logFailure } from './failure-log.ts';
 import type { Pool } from 'pg';
 import type { DecisionModel, DecisionQuestion, ModelReview } from '../ports/decisions.ts';
@@ -443,4 +444,14 @@ export function createTrust(options: {
   }
 
   return { check, readOnly, answer, classifyRetiredReply, classifyRepeatedAction, inNod };
+}
+
+export function authorizeNodskyWallpaper(
+  ownerWords: string,
+  enabled: boolean,
+  background: boolean,
+) {
+  if (!enabled) throw new Error('Turn on computer use in Nodsky settings first.');
+  if (background || !wallpaperMode(ownerWords))
+    throw new Error('Send a direct wallpaper request in Nodsky.');
 }

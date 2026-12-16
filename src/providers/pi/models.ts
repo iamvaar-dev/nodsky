@@ -1511,6 +1511,11 @@ export async function createPiModelRuntime(
       ...(companion
         ? { reasoning: access.textModel!.effort === 'off' ? undefined : access.textModel!.effort }
         : {}),
+      ...(access.provider === 'openai' &&
+      access.serviceTier === 'priority' &&
+      hasApi(target, 'openai-responses')
+        ? { serviceTier: 'priority' as const }
+        : {}),
       ...(guardedFetch ||
       (
         [
@@ -1570,6 +1575,12 @@ export async function createPiModelRuntime(
         const body = (changed ?? payload) as Record<string, unknown>;
         if (access.provider === 'openrouter')
           body.provider = { require_parameters: true, allow_fallbacks: false };
+        if (
+          access.provider === 'openai' &&
+          access.serviceTier === 'priority' &&
+          hasApi(target, 'openai-responses')
+        )
+          body.service_tier = 'priority';
         if (
           access.provider === 'openai' &&
           !subscription &&

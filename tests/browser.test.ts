@@ -175,6 +175,83 @@ test(
       const foreignThread = await activeThread(db.pool, 'other');
       const turnId = await insertTurn(thread.id, ownerId, 'Synthetic browser');
       const foreignTurnId = await insertTurn(foreignThread.id, 'other', 'Foreign browser');
+      const sky = randomUUID();
+      const other = randomUUID();
+      await db.pool.query(
+        `INSERT INTO bots(id,owner_id,name,model,uid,nodsky) VALUES ($1,$3,'Nodsky','{}',100000,true),($2,'other','Nodsky','{}',100000,true)`,
+        [sky, other, ownerId],
+      );
+      assert.equal((await request('/api/nodsky/' + other + '/screen')).statusCode, 404);
+      assert.equal((await request('/api/nodsky/' + sky + '/screen')).statusCode, 404);
+      const skyTurn = randomUUID();
+      await db.pool.query(
+        `INSERT INTO turns(id,owner_id,thread_id,bot_id,session_id,source,prompt,status) VALUES($1,$2,$3,$4,$4,'user','Synthetic run','running')`,
+        [skyTurn, ownerId, thread.id, sky],
+      );
+      const { createComputerUse } = await import('../src/server/computer-use.ts');
+      const { default: fastify } = await import('fastify');
+      const desktop = fastify();
+      let frameReads = 0;
+      const native = createComputerUse(db.pool, ownerId, {
+        platform: 'darwin',
+        desktop: {
+          request: async (req) => {
+            if (req.op === 'apps')
+              return { apps: [{ bundle: 'com.example.Notes', name: 'Notes', pid: 43 }] };
+            if (req.op === 'windows')
+              return { windows: [{ id: 'synthetic-window', title: 'Notes' }] };
+            if (req.op === 'screenshot') {
+              assert.equal(req.noSecureFocus, true);
+              assert.equal(req.window, 'synthetic-window');
+              frameReads++;
+              return { image: Buffer.from('synthetic-window-frame').toString('base64') };
+            }
+            throw new Error('Unexpected desktop request');
+          },
+        },
+      });
+      native.registerRoutes(desktop);
+      try {
+        await db.pool.query(
+          'INSERT INTO preferences(owner_id,computer_use) VALUES($1,true) ON CONFLICT(owner_id) DO UPDATE SET computer_use=true',
+          [ownerId],
+        );
+        await db.pool.query(
+          "UPDATE turns SET source='user',message_id=gen_random_uuid() WHERE id IN ($1,$2)",
+          [skyTurn, turnId],
+        );
+        const open = async (id: string) => {
+          const turn = { turnId: id, threadId: thread.id };
+          const prepared = await native.prepare(turn, 'COMPUTER_OPEN', {
+            bundle: 'com.example.Notes',
+          });
+          return native.execute(turn, 'COMPUTER_OPEN', prepared);
+        };
+        await assert.rejects(open(turnId), /Nodsky/);
+        await open(skyTurn);
+        const preview = (id: string) => desktop.inject({ url: '/api/nodsky/' + id + '/window' });
+        assert.equal((await preview(other)).statusCode, 204);
+        assert.equal((await preview(sky)).body, 'synthetic-window-frame');
+        await db.pool.query('UPDATE turns SET parent_turn_id=$1 WHERE id=$2', [turnId, skyTurn]);
+        await assert.rejects(open(skyTurn), /Nodsky/);
+        await db.pool.query("UPDATE turns SET status='cancelled' WHERE id=$1", [skyTurn]);
+        assert.equal((await preview(sky)).statusCode, 204);
+        assert.equal(frameReads, 1);
+      } finally {
+        await desktop.close();
+      }
+      await db.pool.query(
+        "UPDATE turns SET source='event',message_id=NULL,parent_turn_id=NULL WHERE id IN ($1,$2)",
+        [skyTurn, turnId],
+      );
+      assert.equal((await request('/api/nodsky/' + sky + '/screen')).statusCode, 200);
+      assert.deepEqual(captures.splice(0), [sky]);
+      await db.pool.query(
+        "UPDATE turns SET status='waiting',waiting_reason='credentials' WHERE id=$1",
+        [skyTurn],
+      );
+      assert.equal((await request('/api/nodsky/' + sky + '/screen')).statusCode, 423);
+      await db.pool.query('DELETE FROM turns WHERE id=$1', [skyTurn]);
       const frame = await request('/api/browser/screen');
       assert.equal(frame.statusCode, 200);
       assert.equal(frame.headers['cache-control'], 'no-store');

@@ -162,6 +162,8 @@ export async function initializeDatabase() {
       created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
       uid integer NOT NULL CHECK (uid>=100000), archived_at timestamptz, retired_at timestamptz
     );
+    ALTER TABLE bots ADD COLUMN IF NOT EXISTS nodsky boolean NOT NULL DEFAULT false;
+    CREATE UNIQUE INDEX IF NOT EXISTS bots_nodsky ON bots(owner_id) WHERE nodsky AND archived_at IS NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS bots_name ON bots(owner_id,lower(name)) WHERE archived_at IS NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS bots_uid ON bots(owner_id,uid);
     ALTER TABLE messages ADD COLUMN IF NOT EXISTS bot_id uuid;

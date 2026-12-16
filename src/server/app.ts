@@ -1447,9 +1447,22 @@ export async function createApp(dependencies: AppDependencies = {}) {
     );
     return rows[0] ? typedLogin(rows[0].browser, rows[0].since.getTime()) : undefined;
   }
-  async function readBrowserScreen(reply: FastifyReply) {
+  async function readBrowserScreen(reply: FastifyReply, sky?: string) {
     const thread = await activeThread(pool);
-    const browserId = (await readCurrentBrowser())?.browserId ?? thread.id;
+    const eligible = async () =>
+      !sky ||
+      Boolean(
+        (
+          await pool.query(
+            `SELECT 1 FROM bots b JOIN turns u ON u.bot_id=b.id AND u.owner_id=b.owner_id AND u.session_id=b.id
+  WHERE b.id=$1 AND b.owner_id=$2 AND b.nodsky AND b.archived_at IS NULL AND u.thread_id=$3 LIMIT 1`,
+            [sky, ownerId, thread.id],
+          )
+        ).rowCount,
+      );
+    if (!(await eligible()))
+      return reply.code(404).send({ error: 'Nodsky has no browser session.' });
+    const browserId = sky ?? (await readCurrentBrowser())?.browserId ?? thread.id;
     const blocked = () => credentialEntryOpen(thread.id, browserId);
     const paused = 'Browser observations are paused during credential entry.';
     if (await blocked()) return reply.code(423).send({ error: paused });
@@ -1464,7 +1477,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
       throw error;
     }
     const current = await activeThread(pool);
-    if (current.id !== thread.id)
+    if (current.id !== thread.id || !(await eligible()))
       return reply.code(409).send({ error: 'The browser session changed. Request a new view.' });
     if (await blocked()) return reply.code(423).send({ error: paused });
     if (!screen) return reply.code(404).send({ error: 'There is no browser screen yet.' });
@@ -1473,6 +1486,9 @@ export async function createApp(dependencies: AppDependencies = {}) {
     if (screenStatus?.capturedAt) reply.header('X-Screen-Captured-At', screenStatus.capturedAt);
     return reply.type('image/png').send(screen);
   }
+  app.get('/api/nodsky/:id/screen', (request, reply) =>
+    readBrowserScreen(reply, z.object({ id: z.uuid() }).parse(request.params).id),
+  );
   app.get('/api/browser/screen', (_request, reply) => readBrowserScreen(reply));
   app.get('/api/browser-handoff/stream', async (request, reply) => {
     const view = dependencies.computer?.view;

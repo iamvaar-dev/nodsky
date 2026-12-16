@@ -1,3 +1,5 @@
+import { latestWallpaper } from './nodsky/wallpaper.mjs';
+import { wallpaperMode } from '../../src/shared/nodsky-rules.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -15,6 +17,25 @@ import {
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import {
+  buildFrameRecord,
+  computeChangedRect,
+  createFrameCache,
+  normalizedToScreenPoint,
+  pngSize,
+  pointInBounds,
+  toDataUrl,
+} from './nodsky/capture.mjs';
+import {
+  isBlockedLocalBundle,
+  isDangerousLocalKey,
+  isDangerousLocalLabel,
+  isSystemShortcutLocal,
+  normalizeLocalShortcut,
+} from '../../src/shared/nodsky-rules.mjs';
+import { controlHints, controlMap, rankedControls } from './nodsky/control-map.mjs';
+import { movePointerWithEasing } from './nodsky/native-input.mjs';
+import { patchMatches } from './nodsky/patch-guard.mjs';
 
 const answerMs = 30_000;
 const ref = /^@[a-z0-9]{6,32}:e\d{1,7}$/;
@@ -39,11 +60,23 @@ const appSteps = new Set([
   'find',
   'screenshot',
   'press',
+  'double_click',
+  'right_click',
+  'hover',
+  'scroll',
+  'drag',
   'focus',
   'select',
   'set_value',
   'type',
   'key',
+  'click_at',
+  'hover_at',
+  'drag_at',
+  'scroll_at',
+  'window_action',
+  'copy_region',
+  'annotate',
 ]);
 const chromiumFrameworks =
   /Electron Framework|Chromium|Chrome Framework|Edge Framework|Brave Browser Framework/i;
@@ -379,7 +412,72 @@ export function createComputerHelper({
   ownerWaitMs = 15_000,
   lingerMs = 2000,
   backgroundLingerMs = 10_000,
+  returnFocus = true,
+  nativeInput,
+  axAccess,
+  captureScreen,
+  liveCapture,
+  downloadsDirectory = () => join(homedir(), 'Downloads'),
+  hasAccessibility = () => true,
+  overlay,
+  reviewPanel,
+  createImage,
+  copyImageToClipboard,
+  skyControls,
+  parkSky,
+  restoreSky,
+  slowPointer = () => false,
+  overlayRects = () => [],
 }) {
+  const liveTargets = new Map();
+  const frameCache = createFrameCache({ ttlMs: 180 });
+  let cachedDisplays;
+  let cachedOpenApps;
+  let lastLiveThumb = null;
+  const clearDisplayCache = () => {
+    cachedDisplays = undefined;
+  };
+  const readOpenApps = async (keptOut = [], fresh = false) => {
+    if (!fresh && cachedOpenApps && Date.now() - cachedOpenApps.at < 2000)
+      return cachedOpenApps.apps.filter(
+        (item) => !isBlockedLocalBundle(item.bundle, keptOut, { allowEditor: true }),
+      );
+    const data = await run(['list-apps']).catch(() => ({ apps: [] }));
+    const raw = Array.isArray(data?.apps) ? data.apps : [];
+    const seenBundles = new Set();
+    const apps = [];
+    for (const item of raw) {
+      const bundle =
+        item.bundle_id ??
+        (platform === 'darwin' ? await bundleIdForPid(item.pid).catch(() => '') : '') ??
+        '';
+      const name = String(item.name ?? '').trim();
+      const key = String(bundle || name).toLowerCase();
+      if (!name || !key || seenBundles.has(key)) continue;
+      seenBundles.add(key);
+      apps.push({ name, bundle: String(bundle || ''), pid: item.pid });
+    }
+    cachedOpenApps = { at: Date.now(), apps };
+    return apps.filter(
+      (item) => !isBlockedLocalBundle(item.bundle, keptOut, { allowEditor: true }),
+    );
+  };
+  async function readDisplays() {
+    if (cachedDisplays && Date.now() - cachedDisplays.at < 5_000) return cachedDisplays.list;
+    const raw = await run(['list-displays']);
+    const list = Array.isArray(raw) ? raw : [];
+    cachedDisplays = { at: Date.now(), list };
+    return list;
+  }
+  const pointBoundsMatch = (a, b, tolerance = 2) =>
+    Boolean(
+      a &&
+      b &&
+      Math.abs(a.x - b.x) <= tolerance &&
+      Math.abs(a.y - b.y) <= tolerance &&
+      Math.abs(a.width - b.width) <= tolerance &&
+      Math.abs(a.height - b.height) <= tolerance,
+    );
   let queue = Promise.resolve();
   let generation = 0;
   const children = new Set();
@@ -408,11 +506,20 @@ export function createComputerHelper({
 
   function launchEntry(args, input, current) {
     return new Promise((resolve, reject) => {
-      const child = execFile('/usr/bin/gio', args, { timeout: 10_000 }, (error) => {
+      const launcher = platform === 'darwin' ? '/usr/bin/open' : '/usr/bin/gio';
+      const child = execFile(launcher, args, { timeout: 10_000 }, (error) => {
         children.delete(child);
         current?.children.delete(child);
-        if (error)
-          reject(new Error(`ACTION_NOT_SUPPORTED: gio could not start the app: ${error.message}`));
+        if (error && platform === 'darwin')
+          reject(
+            new Error('ACTION_FAILED: macOS could not open the browser (' + error.code + ').'),
+          );
+        else if (error)
+          reject(
+            new Error(
+              `ACTION_NOT_SUPPORTED: ${launcher} could not start the app: ${error.message}`,
+            ),
+          );
         else resolve({});
       });
       children.add(child);
@@ -546,11 +653,15 @@ export function createComputerHelper({
         if (request.noSecureFocus && secureFocus(data.tree))
           throw new Error('POLICY_DENIED: A password field has focus, so this step did not run.');
       }
-      if (request.control) {
+      for (const [id, control] of [
+        [request.ref, request.control],
+        [request.to, request.drop],
+      ]) {
+        if (!control) continue;
         const data = await read([
           'snapshot',
           '--root',
-          check(request.ref, ref, 'ref'),
+          check(id, ref, 'ref'),
           '--max-depth',
           '50',
           ...deadline,
@@ -558,7 +669,7 @@ export function createComputerHelper({
         inspectResult(data);
         const node = data.tree;
         if (secure(node)) throw new Error('POLICY_DENIED: Nod never uses password fields.');
-        if (node.role !== request.control.role || (node.name ?? '') !== request.control.name)
+        if (node.role !== control.role || (node.name ?? '') !== control.name)
           throw new Error('STALE_REF: That control changed since this step was checked.');
       }
       alive(started, current);
@@ -645,14 +756,240 @@ export function createComputerHelper({
   }
 
   async function screenshot(request) {
+    if (request.screen !== undefined) {
+      const displayIndex = Number(request.screen);
+      if (!Number.isInteger(displayIndex) || displayIndex < 0 || displayIndex > 16)
+        throw new Error('INVALID: Display index must be a non-negative integer.');
+      const displays = await run(['list-displays']);
+      const list = Array.isArray(displays) ? displays : [];
+      const chosen = list[displayIndex];
+      if (!chosen?.bounds) throw new Error(`INVALID: Display ${displayIndex} is not connected.`);
+      const meta = axAccess ? await axAccess.run('focusedMeta') : null;
+      if (meta?.secure)
+        throw new Error('POLICY_DENIED: A password field has focus, so Nod captured nothing.');
+      const rawWindows = await run(['list-windows']);
+      const visibleWindows = [];
+      for (const [zOrder, item] of (Array.isArray(rawWindows) ? rawWindows : []).entries()) {
+        if (item.visible === false || item.accessible === false || !item.bounds) continue;
+        const bundle =
+          item.bundle_id ?? (platform === 'darwin' ? await bundleIdForPid(item.pid) : '');
+        visibleWindows.push({
+          id: item.id,
+          pid: item.pid,
+          bundle,
+          app: item.app_name ?? '',
+          title: item.title ?? '',
+          bounds: item.bounds,
+          focused: Boolean(item.is_focused),
+          zOrder,
+        });
+      }
+      const frontmost = visibleWindows.find((item) => item.focused) ?? null;
+      let captured = null;
+      if (captureScreen) captured = await captureScreen(displayIndex, chosen);
+      if (!captured?.image) {
+        await mkdir(join(home, 'tmp'), { recursive: true, mode: 0o700 });
+        const path = join(home, 'tmp', `screen-${process.pid}-${Date.now()}.png`);
+        try {
+          await run(['screenshot', '--screen', String(displayIndex), path]);
+          const buffer = await readFile(path);
+          const dims = pngSize(buffer) ?? {
+            width: Math.round(chosen.bounds.width * (chosen.scale ?? 1)),
+            height: Math.round(chosen.bounds.height * (chosen.scale ?? 1)),
+          };
+          captured = {
+            image: buffer.toString('base64'),
+            mimeType: 'image/png',
+            width: dims.width,
+            height: dims.height,
+          };
+        } finally {
+          await rm(path, { force: true });
+        }
+      }
+      const record = buildFrameRecord({
+        kind: 'screen',
+        image: captured.image,
+        mimeType: captured.mimeType ?? 'image/png',
+        width: captured.width,
+        height: captured.height,
+        displayIndex,
+        displayId: chosen.id ?? String(displayIndex),
+        displayBounds: chosen.bounds,
+        scale: chosen.scale ?? 1,
+        frontmost,
+        windows: visibleWindows,
+        priorHash: request.priorHash,
+      });
+      frameCache.put(record);
+      return {
+        image: record.unchanged ? undefined : record.image,
+        unchanged: record.unchanged,
+        mimeType: record.mimeType,
+        frameId: record.frameId,
+        kind: record.kind,
+        displayIndex: record.displayIndex,
+        displayId: record.displayId,
+        displayBounds: record.displayBounds,
+        scale: record.scale,
+        width: record.width,
+        height: record.height,
+        hash: record.hash,
+        capturedAt: record.capturedAt,
+        frontmost: record.frontmost,
+        windows: record.windows,
+      };
+    }
     await mkdir(join(home, 'tmp'), { recursive: true, mode: 0o700 });
     const path = join(home, 'tmp', `window-${process.pid}-${Date.now()}.png`);
     try {
       await guarded(request, ['screenshot', ...scope(request), path]);
-      return { image: (await readFile(path)).toString('base64') };
+      const buffer = await readFile(path);
+      const dims = pngSize(buffer);
+      const windowInfo = request.window
+        ? await windowOf(request).catch(() => undefined)
+        : undefined;
+      const displays = windowInfo?.bounds ? await run(['list-displays']).catch(() => []) : [];
+      const displayList = Array.isArray(displays) ? displays : [];
+      const displayIndex = displayList.findIndex((item) =>
+        pointInBounds(
+          {
+            x: windowInfo.bounds.x + windowInfo.bounds.width / 2,
+            y: windowInfo.bounds.y + windowInfo.bounds.height / 2,
+          },
+          item.bounds,
+        ),
+      );
+      const display = displayList[displayIndex >= 0 ? displayIndex : 0];
+      if (!windowInfo?.bounds || !dims) return { image: buffer.toString('base64') };
+      const record = buildFrameRecord({
+        kind: 'window',
+        image: buffer.toString('base64'),
+        mimeType: 'image/png',
+        width: dims.width,
+        height: dims.height,
+        displayIndex: displayIndex >= 0 ? displayIndex : 0,
+        displayId: display?.id ?? '0',
+        displayBounds: display?.bounds ?? windowInfo.bounds,
+        scale: display?.scale ?? 1,
+        pid: windowInfo.pid,
+        bundle: request.bundle,
+        app: request.app,
+        windowId: request.window,
+        windowTitle: windowInfo.title ?? '',
+        windowBounds: windowInfo.bounds,
+        priorHash: request.priorHash,
+      });
+      frameCache.put(record);
+      return {
+        image: record.unchanged ? undefined : record.image,
+        unchanged: record.unchanged,
+        mimeType: record.mimeType,
+        frameId: record.frameId,
+        kind: record.kind,
+        displayIndex: record.displayIndex,
+        displayId: record.displayId,
+        displayBounds: record.displayBounds,
+        scale: record.scale,
+        width: record.width,
+        height: record.height,
+        hash: record.hash,
+        capturedAt: record.capturedAt,
+        pid: record.pid,
+        bundle: record.bundle,
+        app: record.app,
+        windowId: record.windowId,
+        windowTitle: record.windowTitle,
+        windowBounds: record.windowBounds,
+      };
     } finally {
       await rm(path, { force: true });
     }
+  }
+
+  async function verifyPointDelivery(request, point, expected, frameCheck) {
+    if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y))
+      throw new Error('INVALID: Point coordinates must be finite numbers.');
+    for (const rect of overlayRects()) {
+      if (pointInBounds(point, rect))
+        throw new Error('POLICY_DENIED: Refused input targeting Nodsky overlay or panel.');
+    }
+    if (request.expectedDisplay) {
+      const list = await readDisplays();
+      const match = list.find((item) => String(item.id) === String(request.expectedDisplay.id));
+      if (
+        !match ||
+        !pointBoundsMatch(match.bounds, request.expectedDisplay.bounds, 1) ||
+        Math.abs((match.scale ?? 1) - (request.expectedDisplay.scale ?? 1)) > 0.01
+      )
+        throw new Error('STALE_REF: The display layout or scale changed. Take a new screenshot.');
+    }
+    const rawWindows = await run(['list-windows']);
+    const windows = (Array.isArray(rawWindows) ? rawWindows : []).filter(
+      (item) => item.visible !== false && item.accessible !== false && item.bounds,
+    );
+    const hit = windows.find((item) => pointInBounds(point, item.bounds));
+    if (!hit)
+      throw new Error('AMBIGUOUS_TARGET: No accessible window is visible at those coordinates.');
+    if (presence?.ownPid && hit.pid === presence.ownPid)
+      throw new Error('POLICY_DENIED: Refused input targeting Nod itself.');
+    if (expected) {
+      const expectedId = expected.windowId ?? expected.id;
+      if (expectedId && hit.id !== expectedId)
+        throw new Error('STALE_REF: Another window now covers those coordinates.');
+      if (expected.pid !== undefined && hit.pid !== expected.pid)
+        throw new Error('STALE_REF: The app at those coordinates changed.');
+      if (expected.bounds && !pointBoundsMatch(hit.bounds, expected.bounds, 2))
+        throw new Error('STALE_REF: That window moved or resized. Take a new screenshot.');
+    }
+    if (axAccess) {
+      const axHit = await axAccess.run('hitTest', point);
+      if (axHit?.secure)
+        throw new Error('POLICY_DENIED: Refused input targeting a password field.');
+      if (axHit && expected?.pid !== undefined && axHit.pid && axHit.pid !== expected.pid)
+        throw new Error('STALE_REF: Another app sits above those coordinates.');
+      const meta = await axAccess.run('focusedMeta');
+      if (meta?.secure)
+        throw new Error('POLICY_DENIED: A password field has focus, so this step did not run.');
+    } else if (request.noSecureFocus) {
+      const data = await run([
+        'find',
+        '--app',
+        hit.app_name ?? appArg(request),
+        '--window-id',
+        hit.id,
+        '--state',
+        'focused',
+        '--limit',
+        '0',
+        ...deadline,
+      ]).catch(() => ({ matches: [] }));
+      if (
+        !Array.isArray(data.matches) ||
+        data.truncated ||
+        data.matches.some(
+          (node) =>
+            secure(node) ||
+            node.path?.some(
+              (part) => typeof part !== 'string' || secure({ role: part.split(':')[0] }),
+            ),
+        )
+      )
+        throw new Error('POLICY_DENIED: A password field has focus, so this step did not run.');
+    }
+    if (frameCheck && createImage && request.expectedFrame && captureScreen) {
+      const live = await captureScreen(request.displayIndex ?? 0);
+      if (live?.image && !patchMatches(createImage, request.expectedFrame, live.image, frameCheck))
+        throw new Error('STALE_REF: The pixels at that target changed. Take a new screenshot.');
+    }
+    return hit;
+  }
+
+  async function ensurePointFocus(hit, request) {
+    if (hit.is_focused) return;
+    const bundle = (platform === 'darwin' ? await bundleIdForPid(hit.pid) : '') || hit.app_name;
+    const target = { app: hit.app_name, bundle, window: hit.id };
+    await focused(target, hit, async () => {});
   }
 
   const chromiumApps = new Map();
@@ -778,6 +1115,7 @@ export function createComputerHelper({
   }
 
   function giveBack(previous, pid, window) {
+    if (!returnFocus) return Promise.resolve();
     return steps.exit(async () => {
       if (!previous) return;
       const front = await frontmost();
@@ -805,8 +1143,8 @@ export function createComputerHelper({
       const handed = await release(true);
       let previous = handed?.previous;
       try {
-        await waitForOwner(target, window.bounds);
-        if (!handed) {
+        if (ownerIdleSeconds > 0) await waitForOwner(target, window.bounds);
+        if (returnFocus && !handed) {
           const back = await frontmost();
           previous =
             back && back.id !== target.window
@@ -814,7 +1152,7 @@ export function createComputerHelper({
               : undefined;
         }
         frame(target, window.bounds);
-        await run(['focus-window', ...scope(target)]);
+        if (returnFocus || !window.is_focused) await run(['focus-window', ...scope(target)]);
       } catch (error) {
         unframe();
         if (handed) await giveBack(handed.previous, handed.pid, handed.window);
@@ -825,7 +1163,7 @@ export function createComputerHelper({
     } else {
       clearTimeout(session.timer);
       try {
-        await waitForOwner(target, window.bounds);
+        if (ownerIdleSeconds > 0) await waitForOwner(target, window.bounds);
       } catch (error) {
         await release();
         throw error;
@@ -852,6 +1190,7 @@ export function createComputerHelper({
     }
   }
 
+  const activeReviews = new Set();
   async function cancel(step) {
     if (step !== undefined) {
       const current = active.get(step);
@@ -861,6 +1200,8 @@ export function createComputerHelper({
       return;
     }
     generation++;
+    for (const controller of activeReviews) controller.abort();
+    activeReviews.clear();
     for (const child of children) child.kill();
     clearTimeout(backgroundTimer);
     if (session) await release();
@@ -874,6 +1215,8 @@ export function createComputerHelper({
   ) {
     const target = { app: request.app, bundle: request.bundle, window: request.window };
     const window = await found;
+    if (front && !window && ['hover', 'drag', 'double-click'].includes(args[0]))
+      throw new Error('STALE_REF: The pointer target window is gone.');
     const inFront = window && (front || (await chromium(window.pid)));
     if (!inFront)
       try {
@@ -885,10 +1228,16 @@ export function createComputerHelper({
     return focused(target, window, async () => {
       const headed = async () =>
         guarded(ready ? await ready() : request, [...args, '--headed'], input);
-      if (front || args[0] === 'press')
+      if (inFront || args[0] === 'press')
         try {
           return await guarded(request, [...args, '--headed'], input);
         } catch (error) {
+          if (
+            args[0] === 'click' &&
+            error.delivery === 'not_delivered' &&
+            /occluded by (?:scrollarea|group|webarea|document)/i.test(error.message)
+          )
+            return guarded(request, args, input);
           if (!ready || error.delivery !== 'not_delivered' || !/focus/i.test(error.message))
             throw error;
           return headed();
@@ -1003,6 +1352,738 @@ export function createComputerHelper({
 
   const operations = {
     permissions,
+    displays: async () => {
+      const list = await readDisplays();
+      return {
+        displays: list.map((item, index) => ({
+          index,
+          id: String(item.id ?? index),
+          primary: Boolean(item.is_primary),
+          bounds: item.bounds,
+          scale: item.scale ?? 1,
+        })),
+      };
+    },
+    review: async (request) => {
+      if (!reviewPanel) return { unsupported: true };
+      const allowed = await reviewPanel.approve({
+        action: String(request.action ?? 'Action'),
+        details: String(request.details ?? ''),
+        step: request.step,
+        frame: request.frame,
+        signal: request.signal,
+      });
+      return { allowed: Boolean(allowed) };
+    },
+    hit_test: async (request) => {
+      const point = { x: Number(request.x), y: Number(request.y) };
+      if (!Number.isFinite(point.x) || !Number.isFinite(point.y))
+        throw new Error('INVALID: Supply numeric x and y coordinates.');
+      const rawWindows = await run(['list-windows']);
+      const hit = (Array.isArray(rawWindows) ? rawWindows : []).find(
+        (item) =>
+          item.visible !== false && item.accessible !== false && pointInBounds(point, item.bounds),
+      );
+      if (!hit) return { hit: null };
+      const bundle = (platform === 'darwin' ? await bundleIdForPid(hit.pid) : '') || hit.app_name;
+      const axHit = axAccess ? await axAccess.run('hitTest', point) : null;
+      return {
+        hit: {
+          pid: hit.pid,
+          bundle,
+          app: hit.app_name ?? '',
+          windowId: hit.id,
+          title: hit.title ?? '',
+          bounds: hit.bounds,
+          focused: Boolean(hit.is_focused),
+          secure: Boolean(axHit?.secure),
+          documentUrl: axHit?.documentUrl ?? '',
+        },
+      };
+    },
+    focused_meta: async () => ({ meta: axAccess ? await axAccess.run('focusedMeta') : null }),
+    check_field: async (request) => {
+      if (typeof request?.expectedValue !== 'string' || request.expectedValue.length > 5000) {
+        return { checked: false, reason: 'invalid_expected' };
+      }
+      if (!axAccess) return { checked: false, reason: 'unavailable' };
+      const meta = await axAccess.run('focusedMeta').catch(() => null);
+      if (!meta?.pid) return { checked: false, reason: 'no_focus' };
+      if (meta.own || meta.pid === presence?.ownPid) return { checked: false, blocked: true };
+      if (meta.secure) return { checked: false, secure: true };
+      const keptOut = Array.isArray(request?.keptOut) ? request.keptOut : [];
+      if (platform === 'darwin') {
+        const bundle = await bundleIdForPid(meta.pid);
+        if (!bundle || isBlockedLocalBundle(bundle, keptOut, { allowEditor: true })) {
+          return { checked: false, blocked: true };
+        }
+      }
+      const checked = await axAccess
+        .run('checkField', { expectedValue: request.expectedValue })
+        .catch(() => null);
+      return checked ?? { checked: false, reason: 'unavailable' };
+    },
+    live_wallpaper: async (request) => {
+      const mode = wallpaperMode(request.ownerWords);
+      if (platform !== 'darwin' || !mode)
+        throw new Error('Expected an explicit macOS wallpaper request.');
+      if (
+        request.keptOut?.some((id) =>
+          ['com.apple.finder', 'com.apple.systempreferences'].includes(id.toLowerCase()),
+        )
+      )
+        throw new Error('Finder or System Settings is excluded from computer use.');
+      const current = steps.getStore();
+      alive(generation, current);
+      return latestWallpaper(downloadsDirectory(), mode === 'apply', (child, add) => {
+        for (const set of [children, current.children])
+          if (add) set.add(child);
+          else set.delete(child);
+      });
+    },
+    control_hints: async (request) => {
+      liveTargets.clear();
+      if (platform === 'darwin' && !hasAccessibility())
+        return {
+          hints: 'macOS Accessibility permission is missing for the desktop app.',
+          count: 0,
+          source: 'permission',
+        };
+      if (!axAccess || !request.bounds) return { hints: '', count: 0, source: 'unavailable' };
+      let snapshot = await axAccess.run('snapshot');
+      if (snapshot?.axActivated) {
+        await delay(140);
+        snapshot = await axAccess.run('snapshot');
+        if (!controlMap(snapshot, request.bounds).length) {
+          await delay(220);
+          snapshot = await axAccess.run('snapshot');
+        }
+      }
+      if (request.expectedPid && snapshot?.pid !== request.expectedPid)
+        return {
+          hints: 'Focus changed or controls unavailable. Observe again before acting.',
+          count: 0,
+          source: 'unavailable',
+        };
+      if (snapshot?.pid && platform === 'darwin') {
+        const bundle = await bundleIdForPid(snapshot.pid);
+        if (!bundle || isBlockedLocalBundle(bundle, request.keptOut ?? [], { allowEditor: true }))
+          return {
+            hints: 'Accessibility data withheld for this app.',
+            count: 0,
+            source: 'unavailable',
+          };
+      }
+      const items = controlMap(snapshot, request.bounds);
+      if (!items.length) {
+        return {
+          hints:
+            'A11y: unavailable/empty (canvas app such as Excalidraw or lazy browser tree) — verify visually using the screenshot and normalized [0..1000] coordinates.',
+          count: 0,
+          source: snapshot ? 'empty' : 'error',
+        };
+      }
+      const sortedControls = rankedControls(items);
+      for (const item of sortedControls) liveTargets.set(item.target.control.id, item);
+      return {
+        hints: controlHints(items),
+        count: sortedControls.length,
+        source: 'tree',
+        controls: sortedControls.map(({ role, name, x, y, w, h, target: { control } }) => ({
+          binding: control.id,
+          role,
+          name,
+          x,
+          y,
+          w: Math.round(w * 10) / 10,
+          h: Math.round(h * 10) / 10,
+          ...(control.focused ? { focused: true } : {}),
+          ...(control.selected ? { selected: true } : {}),
+        })),
+      };
+    },
+    live_capture: async (request) => {
+      if (!liveCapture)
+        throw new Error('ACTION_NOT_SUPPORTED: Live capture requires the desktop app.');
+      const keptOut = Array.isArray(request?.keptOut) ? request.keptOut : [];
+      let [captured, meta, openApps] = await Promise.all([
+        liveCapture(request.region),
+        axAccess ? axAccess.run('focusedMeta').catch(() => null) : Promise.resolve(null),
+        readOpenApps(keptOut, false).catch(() => []),
+      ]);
+      if (!meta && !request.idle && axAccess) {
+        await delay(60);
+        meta = await axAccess.run('focusedMeta').catch(() => null);
+      }
+      if (!captured?.image)
+        throw new Error('ACTION_FAILED: Could not capture the screen for Gemini Live.');
+      let frontmost = null;
+      if (meta?.own || (meta?.pid && meta.pid === presence?.ownPid)) {
+        frontmost = {
+          pid: meta.pid,
+          bundle: 'dev.nod.desktop',
+          app: 'Nodsky',
+          own: true,
+        };
+      } else if (meta?.pid) {
+        const info = platform === 'darwin' ? await appProcess(meta.pid) : undefined;
+        const bundle = platform === 'darwin' ? await bundleIdForPid(meta.pid) : '';
+        const appNameLabel = info?.bundle ? basename(info.bundle, '.app') : '';
+        frontmost = {
+          pid: meta.pid,
+          ...(bundle ? { bundle } : {}),
+          ...(appNameLabel ? { app: appNameLabel } : {}),
+          ...(meta.windowTitle ? { windowTitle: meta.windowTitle } : {}),
+          ...(meta.focusedRole ? { focusedRole: meta.focusedRole } : {}),
+          ...(meta.focusedLabel ? { focusedLabel: meta.focusedLabel } : {}),
+        };
+      }
+      let changedRect;
+      if (!request.region && !request.idle && createImage) {
+        try {
+          const img = createImage(toDataUrl(captured.image, 'image/jpeg'));
+          if (typeof img?.resize === 'function' && typeof img?.toBitmap === 'function') {
+            const imgSize =
+              typeof img.getSize === 'function' ? img.getSize() : { width: 160, height: 90 };
+            const cols = 160;
+            const rows = Math.max(
+              1,
+              Math.round((Math.max(1, imgSize.height) * cols) / Math.max(1, imgSize.width)),
+            );
+            const thumb = img.resize({ width: cols, height: rows }).toBitmap();
+            if (lastLiveThumb && lastLiveThumb.length === thumb.length) {
+              changedRect = computeChangedRect(lastLiveThumb, thumb, cols, rows, 24);
+            }
+            lastLiveThumb = thumb;
+          }
+        } catch {}
+      }
+      return {
+        ...captured,
+        ...(changedRect !== undefined ? { changedRect } : {}),
+        frontmost,
+        openApps: openApps.slice(0, 25).map(({ name, bundle }) => ({ name, bundle })),
+      };
+    },
+    live_preview: async (request) => {
+      if (!overlay) return { ok: false };
+      if (request?.clear) {
+        overlay.clear?.();
+        return { ok: true };
+      }
+      const step = request?.liveStep;
+      if (!step || !Number.isFinite(Number(step.x)) || !Number.isFinite(Number(step.y))) {
+        return { ok: false };
+      }
+      const bounds =
+        request.displayBounds && request.displayBounds.width > 0 && request.displayBounds.height > 0
+          ? request.displayBounds
+          : undefined;
+      await overlay
+        .highlightTarget?.(
+          {
+            x: Number(step.x),
+            y: Number(step.y),
+            w: Number(step.w ?? 0),
+            h: Number(step.h ?? 0),
+            text: String(step.action ?? '').replaceAll('_', ' '),
+          },
+          bounds,
+          { lifetimeMs: 3000 },
+        )
+        .catch(() => {});
+      return { ok: true };
+    },
+    resolve_review: async (request) => ({
+      resolved: Boolean(reviewPanel?.respond?.(Boolean(request?.allow))),
+    }),
+    live_step: async (request) => {
+      const step = request.liveStep;
+      if (!step || typeof step !== 'object') throw new Error('INVALID: Missing live step.');
+      const keptOut = Array.isArray(request.keptOut) ? request.keptOut : [];
+      const current = steps.getStore();
+      const started = current?.generation ?? generation;
+      alive(started, current);
+      const boundPoint = async (binding, x, y, bounds) => {
+        if (!binding) return normalizedToScreenPoint(bounds, x, y);
+        const item = liveTargets.get(binding);
+        if (
+          !item ||
+          item.x !== x ||
+          item.y !== y ||
+          !axAccess ||
+          !(await axAccess.run('matches', item.target))
+        )
+          throw new Error('STALE_REF: The observed control moved or changed. Observe again.');
+        alive(started, current);
+        const c = item.target.control;
+        return { x: Math.round(c.x + c.width / 2), y: Math.round(c.y + c.height / 2) };
+      };
+      const approveLive = async (action, details, stepInfo, frame, displayBounds) => {
+        if (!reviewPanel)
+          throw new Error('POLICY_DENIED: Review panel unavailable for destructive action.');
+        const controller = new AbortController();
+        activeReviews.add(controller);
+        try {
+          const allowed = await reviewPanel.approve({
+            action,
+            details,
+            step: stepInfo,
+            frame,
+            displayBounds,
+            signal: controller.signal,
+          });
+          if (!allowed) throw new Error('POLICY_DENIED: Cancelled by owner.');
+        } finally {
+          activeReviews.delete(controller);
+        }
+      };
+      const waitForBundleFocus = async (bundle) => {
+        if (!axAccess) {
+          await delay(120);
+          return;
+        }
+        const until = Date.now() + 850;
+        while (Date.now() < until) {
+          alive(started, current);
+          const focusedMeta = await axAccess.run('focusedMeta').catch(() => null);
+          const focusedBundle = focusedMeta?.pid ? await bundleIdForPid(focusedMeta.pid) : '';
+          if (focusedBundle.toLowerCase() === bundle.toLowerCase()) break;
+          await delay(40);
+        }
+      };
+      const resolveRunningApp = async (query) => {
+        const wanted = String(query ?? '')
+          .trim()
+          .toLowerCase();
+        if (!wanted) return null;
+        const apps = await readOpenApps(keptOut, true);
+        return (
+          apps.find(
+            (item) => item.bundle.toLowerCase() === wanted || item.name.toLowerCase() === wanted,
+          ) ??
+          apps.find((item) => item.name.toLowerCase().includes(wanted)) ??
+          null
+        );
+      };
+      if (step.action === 'observe') {
+        cachedOpenApps = undefined;
+        return { note: 'Requested a fresh screen observation.' };
+      }
+      if (step.action === 'apps') {
+        const apps = await readOpenApps(keptOut, true);
+        return {
+          note: apps.length
+            ? `Open apps: ${apps.map((item) => `${item.name}${item.bundle ? ` (${item.bundle})` : ''}`).join(', ')}.`
+            : 'No open apps found.',
+        };
+      }
+      if (step.action === 'open') {
+        if (platform !== 'darwin')
+          throw new Error('ACTION_NOT_SUPPORTED: Direct live open currently supports macOS.');
+        let bundle = String(step.bundle ?? '');
+        let label = String(step.name ?? step.text ?? '');
+        if (!bundle) {
+          const match = await resolveRunningApp(step.text);
+          if (!match?.bundle)
+            throw new Error(
+              `INVALID: "${step.text}" is not a built-in alias or currently open app. Call apps to see open apps.`,
+            );
+          bundle = match.bundle;
+          label = match.name;
+        }
+        if (isBlockedLocalBundle(bundle, keptOut, { allowEditor: true }))
+          throw new Error(`POLICY_DENIED: ${label} is blocked or kept out.`);
+        if (axAccess) {
+          const focused = await axAccess.run('focusedMeta').catch(() => null);
+          const focusedBundle = focused?.pid ? await bundleIdForPid(focused.pid) : '';
+          if (focusedBundle && focusedBundle.toLowerCase() === bundle.toLowerCase()) {
+            return { note: `${label} is already focused.` };
+          }
+        }
+        await new Promise((resolve, reject) =>
+          execFile('/usr/bin/open', ['-b', bundle], { timeout: 5000 }, (error) =>
+            error ? reject(error) : resolve(),
+          ),
+        );
+        cachedOpenApps = undefined;
+        await waitForBundleFocus(bundle);
+        return { note: `Opened ${label}.` };
+      }
+      if (step.action === 'open_url') {
+        if (platform !== 'darwin')
+          throw new Error('ACTION_NOT_SUPPORTED: open_url currently supports macOS.');
+        const bundle = String(step.bundle ?? 'com.google.Chrome');
+        const url = new URL(String(step.text ?? ''));
+        if (
+          ![
+            'com.google.Chrome',
+            'com.apple.Safari',
+            'org.mozilla.firefox',
+            'com.microsoft.edgemac',
+            'com.brave.Browser',
+          ].includes(bundle) ||
+          url.protocol !== 'https:' ||
+          url.username ||
+          url.password ||
+          url.port
+        )
+          throw new Error('POLICY_DENIED: Unsupported browser or address.');
+        if (isBlockedLocalBundle(bundle, keptOut))
+          throw new Error('POLICY_DENIED: That browser is kept out.');
+        await new Promise((resolve, reject) =>
+          execFile('/usr/bin/open', ['-b', bundle, url.href], { timeout: 5000 }, (error) =>
+            error ? reject(error) : resolve(),
+          ),
+        );
+        cachedOpenApps = undefined;
+        await waitForBundleFocus(bundle);
+        return {
+          note: `Requested navigation to ${url.hostname} in ${bundle}. Verify the loaded page in the new screenshot.`,
+        };
+      }
+      if (step.action === 'wait') {
+        const ms = Math.max(50, Math.min(1000, Math.round(Number(step.ms ?? 300))));
+        await delay(ms);
+        alive(started, current);
+        return { note: `Waited ${ms} ms.` };
+      }
+      const boundsFromRequest = request.displayBounds;
+      const getBounds = async () => {
+        if (boundsFromRequest && boundsFromRequest.width > 0 && boundsFromRequest.height > 0)
+          return boundsFromRequest;
+        const displays = await readDisplays();
+        const chosen = displays.find((item) => item.is_primary) ?? displays[0];
+        if (!chosen?.bounds) throw new Error('ACTION_FAILED: Could not read display bounds.');
+        return chosen.bounds;
+      };
+      if (step.action === 'window') {
+        const operation = String(step.operation ?? '');
+        let targetApp = null;
+        if (step.app || step.text) {
+          targetApp = await resolveRunningApp(step.app || step.text);
+          if (!targetApp?.bundle)
+            throw new Error(
+              `INVALID: Window target "${step.app || step.text}" is not currently open. Call apps to list open apps.`,
+            );
+        } else if (axAccess && platform === 'darwin') {
+          const meta = await axAccess.run('focusedMeta').catch(() => null);
+          if (meta?.pid) {
+            const bundle = await bundleIdForPid(meta.pid);
+            const info = await appProcess(meta.pid);
+            targetApp = {
+              pid: meta.pid,
+              bundle,
+              name: info?.bundle ? basename(info.bundle, '.app') : bundle,
+            };
+          }
+        }
+        if (!targetApp?.bundle) throw new Error('INVALID: No target window app found.');
+        if (
+          /^(dev\.nod\.desktop(\..+)?|com\.github\.electron|io\.n8n\.nod|nod)$/i.test(
+            targetApp.bundle,
+          )
+        )
+          throw new Error('POLICY_DENIED: Nodsky cannot move or alter its own window.');
+        if (isBlockedLocalBundle(targetApp.bundle, keptOut))
+          throw new Error(`POLICY_DENIED: ${targetApp.name} is blocked or kept out.`);
+        const windows = await Promise.race([
+          run(['list-windows', '--app', targetApp.bundle]).catch(() => []),
+          delay(2_000).then(() => null),
+        ]);
+        if (windows === null) {
+          throw new Error(
+            `ACTION_FAILED: Listing windows for ${targetApp.name} timed out. Use open or click directly.`,
+          );
+        }
+        const visible = (Array.isArray(windows) ? windows : []).filter(
+          (item) => item.visible !== false && item.accessible !== false,
+        );
+        const chosen = visible.find((item) => item.is_focused) ?? visible[0];
+        if (!chosen)
+          throw new Error(`ACTION_FAILED: No accessible window found for ${targetApp.name}.`);
+        const bounds = await getBounds();
+        const result = await operations.window_action({
+          app: targetApp.name,
+          bundle: targetApp.bundle,
+          window: chosen.id,
+          operation,
+          ...(operation === 'move'
+            ? {
+                x: bounds.x + Math.round((Number(step.x) * bounds.width) / 1000),
+                y: bounds.y + Math.round((Number(step.y) * bounds.height) / 1000),
+              }
+            : {}),
+          ...(operation === 'resize'
+            ? {
+                width: Math.max(100, Math.round((Number(step.w) * bounds.width) / 1000)),
+                height: Math.max(100, Math.round((Number(step.h) * bounds.height) / 1000)),
+              }
+            : {}),
+        });
+        cachedOpenApps = undefined;
+        await delay(120);
+        return {
+          note: `${targetApp.name} window ${operation} done.`,
+          ...(result?.windowId ? { windowId: result.windowId } : {}),
+        };
+      }
+      if (['label', 'box', 'line'].includes(step.action)) {
+        if (!overlay)
+          throw new Error('ACTION_NOT_SUPPORTED: Screen annotations require the desktop app.');
+        const bounds = await getBounds();
+        if (request.binding) await boundPoint(request.binding, step.x, step.y, bounds);
+        await overlay.show(step, bounds);
+        return { note: `Marked ${step.text || step.action}.` };
+      }
+      if (step.action === 'copy_region') {
+        if (!copyImageToClipboard || !createImage || !liveCapture)
+          throw new Error('ACTION_NOT_SUPPORTED: Region clipboard copy requires the desktop app.');
+        const captured = await liveCapture();
+        if (!captured?.image) throw new Error('ACTION_FAILED: Could not capture the screen.');
+        await approveLive(
+          'copy region',
+          'Copy selected screen region to clipboard',
+          step,
+          toDataUrl(captured.image, 'image/jpeg'),
+          captured.bounds ?? (await getBounds()),
+        );
+        const img = createImage(toDataUrl(captured.image, 'image/jpeg'));
+        const { width, height } = img.getSize();
+        const x = Math.floor((width * Number(step.x)) / 1000);
+        const y = Math.floor((height * Number(step.y)) / 1000);
+        const w = Math.max(1, Math.floor((width * Number(step.w)) / 1000));
+        const h = Math.max(1, Math.floor((height * Number(step.h)) / 1000));
+        const cropped = img.crop({ x, y, width: w, height: h });
+        await copyImageToClipboard(cropped.toPNG());
+        return { note: 'Copied region to clipboard.' };
+      }
+      if (!nativeInput)
+        throw new Error('ACTION_NOT_SUPPORTED: Native input driver is unavailable.');
+      if (platform === 'darwin' && !hasAccessibility())
+        throw new Error('PERM_DENIED: Allow Accessibility in System Settings to control apps.');
+      const meta = axAccess ? await axAccess.run('focusedMeta').catch(() => null) : null;
+      if (meta?.secure)
+        throw new Error('POLICY_DENIED: A password field has focus, so Nodsky sent nothing.');
+      const checkFocusedBundle = async () => {
+        if (meta?.own || (meta?.pid && meta.pid === presence?.ownPid))
+          throw new Error(
+            'POLICY_DENIED: Nodsky has focus. Call open for the target app or click inside its window first.',
+          );
+        if (platform !== 'darwin' || !meta?.pid) return;
+        const bundle = await bundleIdForPid(meta.pid);
+        if (/^(dev\.nod\.desktop(\..+)?|com\.github\.electron|io\.n8n\.nod|nod)$/i.test(bundle))
+          throw new Error(
+            'POLICY_DENIED: Nodsky has focus. Call open for the target app or click inside its window first.',
+          );
+        if (bundle && isBlockedLocalBundle(bundle, keptOut))
+          throw new Error('POLICY_DENIED: That app is blocked or kept out.');
+      };
+      const checkPointTarget = async (point, requireReview, displayBounds) => {
+        if (overlayRects().some((rect) => pointInBounds(point, rect))) {
+          if (parkSky?.(point)) {
+            await delay(35);
+          } else {
+            throw new Error(
+              'STALE_REF: Nodsky covers this point. Observe the screen again and choose a visible target.',
+            );
+          }
+        }
+        const axHit = axAccess ? await axAccess.run('hitTest', point).catch(() => null) : null;
+        if (axHit?.secure)
+          throw new Error('POLICY_DENIED: Refused input targeting a password field.');
+        if (platform === 'darwin' && axHit?.pid) {
+          if (axHit.pid === presence?.ownPid)
+            throw new Error(
+              'STALE_REF: Nodsky covers this point. Observe again before continuing.',
+            );
+          const bundle = await bundleIdForPid(axHit.pid);
+          if (bundle && isBlockedLocalBundle(bundle, keptOut))
+            throw new Error('POLICY_DENIED: That app is blocked or kept out.');
+        }
+        if (requireReview && axHit?.label && isDangerousLocalLabel(axHit.label)) {
+          const captured = liveCapture ? await liveCapture().catch(() => null) : null;
+          await approveLive(
+            step.action.replaceAll('_', ' '),
+            axHit.label,
+            step,
+            captured?.image ? toDataUrl(captured.image, 'image/jpeg') : undefined,
+            displayBounds,
+          );
+        }
+      };
+      frameCache.clear();
+      if (['move', 'click', 'double_click', 'right_click'].includes(step.action)) {
+        const bounds = await getBounds();
+        const point = await boundPoint(request.binding, step.x, step.y, bounds);
+        try {
+          await checkPointTarget(point, step.action !== 'move', bounds);
+          if (request.requireConfirm && step.action !== 'move') {
+            const captured = liveCapture ? await liveCapture().catch(() => null) : null;
+            const reasonTag = request.confirmReason
+              ? ` (${String(request.confirmReason).slice(0, 80)})`
+              : '';
+            await approveLive(
+              step.action.replaceAll('_', ' '),
+              `Confirm ${step.action.replaceAll('_', ' ')} at (${point.x},${point.y})${reasonTag}`,
+              step,
+              captured?.image ? toDataUrl(captured.image, 'image/jpeg') : undefined,
+              bounds,
+            );
+          }
+          alive(started, current);
+          await movePointerWithEasing(nativeInput, point, point, {
+            slow: slowPointer(),
+            check: () => alive(started, current),
+          });
+          if (step.action !== 'move') {
+            await delay(15);
+            alive(started, current);
+            if (request.binding) await boundPoint(request.binding, step.x, step.y, bounds);
+            const button = step.action === 'right_click' ? 'right' : 'left';
+            const count = step.action === 'double_click' ? 2 : 1;
+            nativeInput.click(point, button, count);
+            await delay(55);
+          }
+          return {
+            note: `${step.action.replaceAll('_', ' ')} (${point.x},${point.y} px).`,
+          };
+        } finally {
+          restoreSky?.();
+        }
+      }
+      if (step.action === 'drag') {
+        const bounds = await getBounds();
+        const from = await boundPoint(request.binding, step.x, step.y, bounds);
+        const to = await boundPoint(request.destinationBinding, step.toX, step.toY, bounds);
+        const screenPoints =
+          Array.isArray(step.points) && step.points.length >= 2
+            ? step.points.map((entry) => normalizedToScreenPoint(bounds, entry.x, entry.y))
+            : undefined;
+        try {
+          if (overlayRects().length && parkSky?.()) await delay(45);
+          const vertices = screenPoints ?? [from, to];
+          for (const [index, point] of vertices.entries()) {
+            alive(started, current);
+            await checkPointTarget(point, index === 0, bounds);
+          }
+          if (request.requireConfirm) {
+            const captured = liveCapture ? await liveCapture().catch(() => null) : null;
+            await approveLive(
+              'drag',
+              `Confirm drag from (${from.x},${from.y}) to (${to.x},${to.y})`,
+              step,
+              captured?.image ? toDataUrl(captured.image, 'image/jpeg') : undefined,
+              bounds,
+            );
+          }
+          alive(started, current);
+          if (request.binding) await boundPoint(request.binding, step.x, step.y, bounds);
+          if (request.destinationBinding)
+            await boundPoint(request.destinationBinding, step.toX, step.toY, bounds);
+          await nativeInput.drag(from, to, {
+            button: step.button ?? 'left',
+            modifiers: step.modifiers ?? [],
+            ...(screenPoints ? { points: screenPoints } : {}),
+            durationMs:
+              step.ms ??
+              (screenPoints ? Math.min(900, Math.max(200, screenPoints.length * 32)) : 280),
+            check: () => alive(started, current),
+          });
+          await delay(55);
+          return {
+            note: screenPoints
+              ? `Dragged stroke (${screenPoints.length} points) from (${from.x},${from.y}) to (${to.x},${to.y}).`
+              : `Dragged (${from.x},${from.y}) to (${to.x},${to.y}).`,
+          };
+        } finally {
+          restoreSky?.();
+        }
+      }
+      if (step.action === 'scroll') {
+        try {
+          if (step.x != null && step.y != null) {
+            const bounds = await getBounds();
+            const point = normalizedToScreenPoint(bounds, step.x, step.y);
+            await checkPointTarget(point, false, bounds);
+            nativeInput.move(point);
+          } else {
+            await checkFocusedBundle();
+          }
+          alive(started, current);
+          nativeInput.scroll(step.dy ?? 0, step.dx ?? 0);
+          await delay(55);
+          return {
+            note:
+              step.dx && !step.dy
+                ? `Scrolled ${step.dx > 0 ? 'right' : 'left'}.`
+                : `Scrolled ${(step.dy ?? 0) >= 0 ? 'down' : 'up'}.`,
+          };
+        } finally {
+          restoreSky?.();
+        }
+      }
+      if (step.action === 'press') {
+        const combo = normalizeLocalShortcut(step.text);
+        if (isSystemShortcutLocal(combo, platform))
+          throw new Error(`POLICY_DENIED: ${combo} is a system shortcut, so Nodsky sent nothing.`);
+        await checkFocusedBundle();
+        const hardConfirmKey =
+          /^(?:(?:cmd|primary|ctrl)\+(?:q|backspace|delete|shift\+backspace|shift\+delete|opt\+backspace|alt\+backspace)|shift\+delete)$/i.test(
+            combo,
+          );
+        const needsKeyReview =
+          hardConfirmKey ||
+          request.requireConfirm ||
+          (isDangerousLocalKey(combo) && !request.decisionAllowed);
+        if (needsKeyReview) {
+          const captured = liveCapture ? await liveCapture().catch(() => null) : null;
+          const reasonTag = request.confirmReason
+            ? ` (${String(request.confirmReason).slice(0, 80)})`
+            : '';
+          await approveLive(
+            'press',
+            `Keys: ${combo}${reasonTag}`,
+            step,
+            captured?.image ? toDataUrl(captured.image, 'image/jpeg') : undefined,
+            captured?.bounds ?? (await getBounds()),
+          );
+        }
+        alive(started, current);
+        const runPress = () => nativeInput.press(combo);
+        if (combo === 'esc' && skyControls?.withEscapePassthrough)
+          await skyControls.withEscapePassthrough(async () => runPress());
+        else runPress();
+        await delay(55);
+        return { note: `Pressed ${combo}.` };
+      }
+      if (step.action === 'type') {
+        await checkFocusedBundle();
+        if (request.axOnly) {
+          const role = String(meta?.focusedRole ?? '').toLowerCase();
+          if (role !== 'textfield' && role !== 'searchfield') {
+            throw new Error('AX_FOCUS_FAILED: Safe AX field focus changed.');
+          }
+        } else if (request.requireConfirm) {
+          const captured = liveCapture ? await liveCapture().catch(() => null) : null;
+          const reasonTag = request.confirmReason
+            ? ` (${String(request.confirmReason).slice(0, 80)})`
+            : '';
+          await approveLive(
+            'type',
+            `Type ${String(step.text ?? '').length} character(s)${reasonTag}`,
+            step,
+            captured?.image ? toDataUrl(captured.image, 'image/jpeg') : undefined,
+            captured?.bounds ?? (await getBounds()),
+          );
+        }
+        alive(started, current);
+        await nativeInput.type(step.text, { check: () => alive(started, current) });
+        await delay(55);
+        return { note: 'Typed text.' };
+      }
+      throw new Error(`Unsupported live step: ${String(step.action)}`);
+    },
     request: async (request) => {
       if (platform === 'darwin' && requestPermission)
         await requestPermission(request.which === 'screen' ? 'screen' : 'accessibility');
@@ -1043,6 +2124,44 @@ export function createComputerHelper({
       return { bundle, name, program };
     },
     open: async (request) => {
+      if (request.url !== undefined) {
+        const url = new URL(request.url);
+        if (
+          platform !== 'darwin' ||
+          ![
+            'com.google.Chrome',
+            'com.apple.Safari',
+            'org.mozilla.firefox',
+            'com.microsoft.edgemac',
+            'com.brave.Browser',
+          ].includes(request.bundle) ||
+          url.protocol !== 'https:' ||
+          url.username ||
+          url.password ||
+          url.port ||
+          url.href !== request.url
+        )
+          throw new Error('POLICY_DENIED: Unsupported browser or address.');
+        await run(['-b', request.bundle, url.href], undefined, launchEntry);
+        await delay(400);
+        const windows = await run(['list-windows', '--app', request.bundle]).catch(() => []);
+        const visible = (Array.isArray(windows) ? windows : []).filter(
+          (item) => item.visible !== false && item.accessible !== false,
+        );
+        const activeWindow = visible.find((item) => item.is_focused) ?? visible[0];
+        const meta = axAccess ? await axAccess.run('focusedMeta') : null;
+        return {
+          ...(activeWindow
+            ? {
+                pid: activeWindow.pid,
+                windowId: activeWindow.id,
+                title: activeWindow.title ?? '',
+                bounds: activeWindow.bounds,
+              }
+            : {}),
+          ...(meta?.documentUrl ? { documentUrl: meta.documentUrl } : {}),
+        };
+      }
       if (platform === 'darwin')
         return { pid: (await run(['launch', check(request.bundle, appName, 'app')])).pid };
       const found = await locate(request);
@@ -1109,8 +2228,225 @@ export function createComputerHelper({
           `PERM_DENIED: macOS ${missing} permission is denied for Nod. Grant ${missing} in System Settings > Privacy & Security, then retry.`,
         );
       }
-      return observe(request, () => screenshot(request));
+      const runScreenshot = () => screenshot(request);
+      if (request.screen !== undefined) return runScreenshot();
+      return observe(request, runScreenshot);
     },
+    click_at: async (request) => {
+      frameCache.clear();
+      const point = { x: Number(request.x), y: Number(request.y) };
+      const hit = await verifyPointDelivery(request, point, request.expectedWindow, {
+        action:
+          request.count === 2
+            ? 'double_click'
+            : request.button === 'right'
+              ? 'right_click'
+              : 'click',
+        x: request.nx ?? 500,
+        y: request.ny ?? 500,
+      });
+      await ensurePointFocus(hit, request);
+      const button = ['left', 'right', 'middle'].includes(request.button) ? request.button : 'left';
+      const count = request.count === 2 ? 2 : 1;
+      const modifiers = Array.isArray(request.modifiers)
+        ? request.modifiers.filter((item) => ['shift', 'meta', 'cmd', 'ctrl', 'alt'].includes(item))
+        : [];
+      if (nativeInput) {
+        const start = request.fromPoint ?? point;
+        await movePointerWithEasing(nativeInput, start, point, { slow: slowPointer() });
+        await delay(15);
+        nativeInput.click(point, button, count, modifiers);
+        return { done: true, backend: nativeInput.backend, windowId: hit.id, pid: hit.pid };
+      }
+      const args = [
+        'mouse-click',
+        '--xy',
+        `${Math.round(point.x)},${Math.round(point.y)}`,
+        '--button',
+        button,
+        '--count',
+        String(count),
+        ...modifiers.flatMap((mod) => ['--modifiers', mod]),
+        '--headed',
+      ];
+      return run(args);
+    },
+    hover_at: async (request) => {
+      const point = { x: Number(request.x), y: Number(request.y) };
+      const hit = await verifyPointDelivery(request, point, request.expectedWindow, {
+        action: 'hover_at',
+        x: request.nx ?? 500,
+        y: request.ny ?? 500,
+      });
+      if (nativeInput) {
+        const start = request.fromPoint ?? point;
+        await movePointerWithEasing(nativeInput, start, point, { slow: slowPointer() });
+        return { done: true, backend: nativeInput.backend, windowId: hit.id, pid: hit.pid };
+      }
+      return run([
+        'mouse-move',
+        '--xy',
+        `${Math.round(point.x)},${Math.round(point.y)}`,
+        '--headed',
+      ]);
+    },
+    drag_at: async (request) => {
+      frameCache.clear();
+      const from = { x: Number(request.x), y: Number(request.y) };
+      const to = { x: Number(request.toX), y: Number(request.toY) };
+      const fromHit = await verifyPointDelivery(request, from, request.expectedWindow, {
+        action: 'drag_at',
+        x: request.nx ?? 500,
+        y: request.ny ?? 500,
+      });
+      const toHit = await verifyPointDelivery(request, to, request.expectedDropWindow);
+      await ensurePointFocus(fromHit, request);
+      const durationMs =
+        typeof request.durationMs === 'number'
+          ? Math.max(80, Math.min(2000, Math.round(request.durationMs)))
+          : 280;
+      if (nativeInput) {
+        const current = steps.getStore();
+        await nativeInput.drag(from, to, {
+          durationMs,
+          check: () => alive(current?.generation ?? generation, current),
+        });
+        return {
+          done: true,
+          backend: nativeInput.backend,
+          windowId: fromHit.id,
+          toWindowId: toHit.id,
+        };
+      }
+      return run([
+        'drag',
+        '--from-xy',
+        `${Math.round(from.x)},${Math.round(from.y)}`,
+        '--to-xy',
+        `${Math.round(to.x)},${Math.round(to.y)}`,
+        '--duration',
+        String(durationMs),
+        '--headed',
+      ]);
+    },
+    scroll_at: async (request) => {
+      frameCache.clear();
+      const point = { x: Number(request.x), y: Number(request.y) };
+      const hit = await verifyPointDelivery(request, point, request.expectedWindow, {
+        action: 'scroll_at',
+        x: request.nx ?? 500,
+        y: request.ny ?? 500,
+      });
+      const direction = check(
+        String(request.direction ?? 'down'),
+        /^(up|down|left|right)$/,
+        'direction',
+      );
+      const amount = Number(check(String(request.amount ?? 3), /^(?:[1-9]|1[0-9]|20)$/, 'amount'));
+      const dx = direction === 'right' ? amount : direction === 'left' ? -amount : 0;
+      const dy = direction === 'up' ? amount : direction === 'down' ? -amount : 0;
+      if (nativeInput) {
+        nativeInput.move(point);
+        nativeInput.scroll(-dy * 40, -dx * 40);
+        return { done: true, backend: nativeInput.backend, windowId: hit.id, pid: hit.pid };
+      }
+      return run([
+        'mouse-wheel',
+        '--x',
+        String(Math.round(point.x)),
+        '--y',
+        String(Math.round(point.y)),
+        '--dx',
+        String(dx),
+        '--dy',
+        String(dy),
+        '--headed',
+      ]);
+    },
+    window_action: async (request) => {
+      frameCache.clear();
+      const operation = check(
+        request.operation,
+        /^(focus|move|resize|minimize|maximize|restore)$/,
+        'window operation',
+      );
+      const targetScope = scope(request);
+      if (operation === 'focus') return run(['focus-window', ...targetScope]);
+      if (operation === 'move') {
+        const x = Number(request.x);
+        const y = Number(request.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y))
+          throw new Error('INVALID: Window move requires numeric x and y.');
+        return run(['move-window', ...targetScope, `--x=${Math.round(x)}`, `--y=${Math.round(y)}`]);
+      }
+      if (operation === 'resize') {
+        const width = Number(request.width);
+        const height = Number(request.height);
+        if (!Number.isFinite(width) || !Number.isFinite(height) || width < 100 || height < 100)
+          throw new Error('INVALID: Window resize requires width and height >= 100.');
+        return run([
+          'resize-window',
+          ...targetScope,
+          '--width',
+          String(Math.round(width)),
+          '--height',
+          String(Math.round(height)),
+        ]);
+      }
+      return run([operation, ...targetScope]);
+    },
+    copy_region: async (request) => {
+      if (!copyImageToClipboard || !createImage)
+        throw new Error('ACTION_NOT_SUPPORTED: Region clipboard copy requires the desktop app.');
+      const shot = await operations.screenshot({ screen: request.screen ?? 0 });
+      const img = createImage(toDataUrl(shot.image, shot.mimeType));
+      const { width, height } = img.getSize();
+      const x = Math.floor((width * Number(request.x)) / 1000);
+      const y = Math.floor((height * Number(request.y)) / 1000);
+      const w = Math.max(1, Math.floor((width * Number(request.w)) / 1000));
+      const h = Math.max(1, Math.floor((height * Number(request.h)) / 1000));
+      const cropped = img.crop({ x, y, width: w, height: h });
+      await copyImageToClipboard(cropped.toPNG());
+      return { copied: true, width: w, height: h };
+    },
+    annotate: async (request) => {
+      if (!overlay)
+        throw new Error('ACTION_NOT_SUPPORTED: Screen annotations require the desktop app.');
+      await overlay.show(
+        {
+          action: request.kind,
+          x: request.x,
+          y: request.y,
+          w: request.w,
+          h: request.h,
+          text: request.text,
+        },
+        request.displayBounds,
+      );
+      return { done: true };
+    },
+    double_click: (request) =>
+      act(request, ['double-click', check(request.ref, ref, 'ref')], { front: true }),
+    right_click: (request) => act(request, ['right-click', check(request.ref, ref, 'ref')]),
+    hover: (request) => act(request, ['hover', check(request.ref, ref, 'ref')], { front: true }),
+    drag: (request) => {
+      if (!request.drop || !request.control || !request.window || !request.expected)
+        throw new Error('INVALID: Drag needs two checked controls and a window.');
+      return act(
+        request,
+        ['drag', '--from', check(request.ref, ref, 'ref'), '--to', check(request.to, ref, 'ref')],
+        { front: true },
+      );
+    },
+    scroll: (request) =>
+      act(request, [
+        'scroll',
+        check(request.ref, ref, 'ref'),
+        '--direction',
+        check(request.direction, /^(up|down|left|right)$/, 'direction'),
+        '--amount',
+        check(String(request.amount), /^(?:[1-9]|1[0-9]|20)$/, 'amount'),
+      ]),
     press: (request) => act(request, ['click', check(request.ref, ref, 'ref')]),
     focus: (request) =>
       act(request, ['focus', check(request.ref, ref, 'ref')], { front: platform === 'win32' }),
@@ -1125,10 +2461,35 @@ export function createComputerHelper({
         input: String(request.text ?? ''),
       }),
     type,
-    key: (request) =>
-      act(request, ['press', check(request.keys, keys, 'keys'), ...scope(request)], {
-        front: platform === 'win32',
-      }),
+    key: async (request) => {
+      const checkedKeys = check(request.keys, keys, 'keys');
+      const runKey = async () => {
+        if (request.fastKey && nativeInput && platform === 'darwin' && !request.expected) {
+          const meta = axAccess ? await axAccess.run('focusedMeta') : null;
+          if (meta?.secure)
+            throw new Error('POLICY_DENIED: A password field has focus, so this step did not run.');
+          const win = await windowOf({
+            app: request.app,
+            bundle: request.bundle,
+            window: request.window,
+          });
+          if (!win) throw new Error('STALE_REF: The target window is no longer open.');
+          if (!win.is_focused)
+            await run([
+              'focus-window',
+              ...scope({ app: request.app, bundle: request.bundle, window: request.window }),
+            ]);
+          nativeInput.press(checkedKeys);
+          return { done: true, backend: nativeInput.backend };
+        }
+        return act(request, ['press', checkedKeys, ...scope(request)], {
+          front: platform === 'win32',
+        });
+      };
+      if (checkedKeys.trim().toLowerCase() === 'escape' && skyControls?.withEscapePassthrough)
+        return skyControls.withEscapePassthrough(runKey);
+      return runKey();
+    },
   };
 
   async function menuBar() {
@@ -1220,16 +2581,29 @@ export function createComputerHelper({
 
   let ready;
   async function operate(request) {
-    await access(binary, constants.X_OK).catch(() => {
-      throw new Error(`agent-desktop is missing at ${binary}.`);
-    });
+    const operation = operations[request?.op];
+    if (!operation) throw new Error(`Unknown computer use step ${String(request?.op)}.`);
+    const needsBinary = ![
+      'annotate',
+      'focused_meta',
+      'check_field',
+      'live_wallpaper',
+      'control_hints',
+      'review',
+      'live_capture',
+      'live_step',
+      'resolve_review',
+    ].includes(request.op);
+    if (needsBinary) {
+      await access(binary, constants.X_OK).catch(() => {
+        throw new Error(`agent-desktop is missing at ${binary}.`);
+      });
+    }
     ready ??= mkdir(home, { recursive: true, mode: 0o700 }).then(() => chmod(home, 0o700));
     await ready.catch((error) => {
       ready = undefined;
       throw error;
     });
-    const operation = operations[request?.op];
-    if (!operation) throw new Error(`Unknown computer use step ${String(request?.op)}.`);
     try {
       return await (appSteps.has(request.op)
         ? shown(request, () => operation(request))
@@ -1241,6 +2615,8 @@ export function createComputerHelper({
 
   return {
     cancel,
+    frameCache,
+    clearDisplayCache,
     async request(request) {
       if (request?.op === 'cancel') return cancel(request.step).then(() => ({}));
       const current = {

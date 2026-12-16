@@ -22,10 +22,30 @@ const window = z
   .string()
   .regex(/^[A-Za-z0-9:._-]{1,200}$/)
   .optional();
+const scope = { ref, pid: pid.optional(), window };
 const bundle = z.string().min(1).max(255);
+const nativeBrowsers = new Set([
+  'com.google.Chrome',
+  'com.apple.Safari',
+  'org.mozilla.firefox',
+  'com.microsoft.edgemac',
+  'com.brave.Browser',
+]);
+const frameLimit = 20;
+const frameTtlMs = 30_000;
+const frameId = z.string().regex(/^f-[a-f0-9]{16}$/);
+const coord = z.number().finite().min(0).max(1000);
+const positiveExtent = z.number().finite().positive().max(1000);
+const pointerActions = new Set<Action>([
+  'COMPUTER_CLICK_AT',
+  'COMPUTER_HOVER_AT',
+  'COMPUTER_DRAG_AT',
+  'COMPUTER_SCROLL_AT',
+]);
 const schemas = {
   COMPUTER_APPS: z.object({}).strict(),
-  COMPUTER_OPEN: z.object({ bundle }).strict(),
+  COMPUTER_DISPLAYS: z.object({}).strict(),
+  COMPUTER_OPEN: z.object({ bundle, url: z.string().url().max(4096).optional() }).strict(),
   COMPUTER_SNAPSHOT: z
     .object({ pid, window, ref: ref.optional(), menu: z.boolean().optional() })
     .strict(),
@@ -41,24 +61,133 @@ const schemas = {
     })
     .strict()
     .refine((input) => input.text || input.role, 'Name the text or role to find.'),
-  COMPUTER_SCREENSHOT: z.object({ pid, window }).strict(),
-  COMPUTER_PRESS: z.object({ ref }).strict(),
-  COMPUTER_FOCUS: z.object({ ref }).strict(),
-  COMPUTER_SELECT: z.object({ ref, option: z.string().min(1).max(200) }).strict(),
-  COMPUTER_SET_VALUE: z.object({ ref, text: z.string().max(100_000) }).strict(),
-  COMPUTER_TYPE: z.object({ ref, text: z.string().min(1).max(10_000) }).strict(),
+  COMPUTER_SCREENSHOT: z.union([
+    z.object({ pid, window }).strict(),
+    z.object({ screen: z.number().int().min(0).max(16) }).strict(),
+  ]),
+  COMPUTER_CLICK_AT: z
+    .object({
+      frame: frameId,
+      x: coord,
+      y: coord,
+      button: z.enum(['left', 'right', 'middle']).optional(),
+      count: z.union([z.literal(1), z.literal(2)]).optional(),
+      modifiers: z
+        .array(z.enum(['shift', 'meta', 'cmd', 'ctrl', 'alt']))
+        .max(4)
+        .optional(),
+    })
+    .strict(),
+  COMPUTER_HOVER_AT: z.object({ frame: frameId, x: coord, y: coord }).strict(),
+  COMPUTER_DRAG_AT: z
+    .object({
+      frame: frameId,
+      x: coord,
+      y: coord,
+      toX: coord,
+      toY: coord,
+      durationMs: z.number().int().min(80).max(2000).optional(),
+    })
+    .strict(),
+  COMPUTER_SCROLL_AT: z
+    .object({
+      frame: frameId,
+      x: coord,
+      y: coord,
+      direction: z.enum(['up', 'down', 'left', 'right']),
+      amount: z.number().int().min(1).max(20).default(3),
+    })
+    .strict(),
+  COMPUTER_WINDOW: z
+    .object({
+      pid,
+      window: z.string().regex(/^[A-Za-z0-9:._-]{1,200}$/),
+      operation: z.enum(['focus', 'move', 'resize', 'minimize', 'maximize', 'restore']),
+      x: z.number().finite().min(-20_000).max(20_000).optional(),
+      y: z.number().finite().min(-20_000).max(20_000).optional(),
+      width: z.number().int().min(100).max(20_000).optional(),
+      height: z.number().int().min(100).max(20_000).optional(),
+    })
+    .strict()
+    .refine(
+      (input) =>
+        (input.operation !== 'move' || (input.x !== undefined && input.y !== undefined)) &&
+        (input.operation !== 'resize' || (input.width !== undefined && input.height !== undefined)),
+      'Supply x and y for move, or width and height for resize.',
+    ),
+  COMPUTER_COPY_REGION: z
+    .object({
+      frame: frameId,
+      x: coord,
+      y: coord,
+      w: positiveExtent,
+      h: positiveExtent,
+    })
+    .strict()
+    .refine(
+      (input) => input.x + input.w <= 1000 && input.y + input.h <= 1000,
+      'Region exceeds frame.',
+    ),
+  COMPUTER_ANNOTATE: z
+    .object({
+      kind: z.enum(['label', 'box', 'line']),
+      x: coord,
+      y: coord,
+      w: positiveExtent.optional(),
+      h: positiveExtent.optional(),
+      text: z.string().max(200).optional(),
+      screen: z.number().int().min(0).max(16).optional(),
+    })
+    .strict()
+    .refine(
+      (input) =>
+        input.kind === 'label' ||
+        (input.w !== undefined &&
+          input.h !== undefined &&
+          input.x + input.w <= 1000 &&
+          input.y + input.h <= 1000),
+      'Box and line require valid w and h within the screen.',
+    ),
+  COMPUTER_DOUBLE_CLICK: z.object({ ...scope }).strict(),
+  COMPUTER_RIGHT_CLICK: z.object({ ...scope }).strict(),
+  COMPUTER_HOVER: z.object({ ...scope }).strict(),
+  COMPUTER_SCROLL: z
+    .object({
+      ...scope,
+      direction: z.enum(['up', 'down', 'left', 'right']),
+      amount: z.number().int().min(1).max(20).default(3),
+    })
+    .strict(),
+  COMPUTER_DRAG: z.object({ ...scope, to: ref }).strict(),
+  COMPUTER_PRESS: z.object({ ...scope }).strict(),
+  COMPUTER_FOCUS: z.object({ ...scope }).strict(),
+  COMPUTER_SELECT: z.object({ ...scope, option: z.string().min(1).max(200) }).strict(),
+  COMPUTER_SET_VALUE: z.object({ ...scope, text: z.string().max(100_000) }).strict(),
+  COMPUTER_TYPE: z.object({ ...scope, text: z.string().min(1).max(10_000) }).strict(),
   COMPUTER_KEY: z.object({ pid, window, keys: z.string().min(1).max(40) }).strict(),
   COMPUTER_KEEP_OUT: z.object({ bundle: z.string().trim().min(1).max(200) }).strict(),
 };
 type Action = keyof typeof schemas;
 const observing = new Set<Action>([
   'COMPUTER_APPS',
+  'COMPUTER_DISPLAYS',
   'COMPUTER_SNAPSHOT',
   'COMPUTER_FIND',
   'COMPUTER_SCREENSHOT',
+  'COMPUTER_ANNOTATE',
 ]);
+const dangerousControl =
+  /\b(delete|remove|erase|trash|empty trash|discard|reset|wipe|clear all|format|uninstall|destroy|purge|send|submit|publish|post|reply|forward|buy|purchase|pay|checkout|order|place order|transfer|withdraw|donate|subscribe|unsubscribe|cancel plan|cancel subscription|close account|sign out|log out|quit|force quit|shut down|restart|overwrite|replace all|share|invite|export|approve|grant|allow|authorize|confirm|revoke|decline|reject|terminate|kill)\b/i;
+const fastNavKeys = /^(?:tab|shift\+tab|escape|esc|left|right|up|down|home|end|pageup|pagedown)$/i;
+const dangerousKeys =
+  /^(?:enter|return|(?:cmd|primary|ctrl)\+(?:w|q|backspace|delete|enter|return|shift\+backspace|shift\+delete|opt\+backspace|alt\+backspace)|shift\+delete)$/i;
 const findLimit = 40;
 const targeted = new Set<Action>([
+  'COMPUTER_DOUBLE_CLICK',
+  'COMPUTER_RIGHT_CLICK',
+  'COMPUTER_HOVER',
+  'COMPUTER_SCROLL',
+  'COMPUTER_DRAG',
   'COMPUTER_PRESS',
   'COMPUTER_FOCUS',
   'COMPUTER_SELECT',
@@ -68,7 +197,55 @@ const targeted = new Set<Action>([
 const beforeDelivery =
   /^(OWNER_ACTIVE|STALE_REF|ACTION_NOT_SUPPORTED|POLICY_DENIED|AMBIGUOUS_TARGET|PERM_DENIED|STOPPED|INVALID):/;
 const step = (action: Action) => action.slice('COMPUTER_'.length).toLowerCase();
-export const computerInternalArgs = ['pid', 'ref', 'window', 'windowBinding'];
+type Rect = { x: number; y: number; width: number; height: number };
+type FrameRecord = {
+  frameId: string;
+  kind: 'screen' | 'window';
+  capturedAtMs: number;
+  capturedAt: string;
+  hash?: string;
+  image?: string;
+  displayIndex: number;
+  displayId: string;
+  displayBounds: Rect;
+  scale: number;
+  width: number;
+  height: number;
+  pid?: number;
+  bundle?: string;
+  app?: string;
+  windowId?: string;
+  windowTitle?: string;
+  windowBounds?: Rect;
+};
+type PointHit = {
+  pid: number;
+  bundle: string;
+  app: string;
+  windowId: string;
+  title: string;
+  bounds: Rect;
+  focused?: boolean;
+  secure?: boolean;
+  documentUrl?: string;
+};
+type BrowserTab = {
+  bundle: string;
+  pid?: number;
+  windowId?: string;
+  title?: string;
+  url: string;
+  origin: string;
+};
+export const computerInternalArgs = [
+  'pid',
+  'ref',
+  'to',
+  'window',
+  'windowBinding',
+  'pointBinding',
+  'frame',
+];
 export const computerRequestArgs = [
   ...computerInternalArgs,
   'windowContext',
@@ -331,7 +508,11 @@ function renderComputerTree(tree: Node | undefined, menuBar = false, mac = true)
 export function createComputerUse(
   pool: Pool,
   ownerId: string,
-  options: { desktop?: DesktopControl; platform?: string },
+  options: {
+    desktop?: DesktopControl;
+    platform?: string;
+    publicUrl?: (value: string) => Promise<{ url: URL }>;
+  },
 ) {
   const { desktop, platform = process.platform } = options;
   const mac = platform === 'darwin';
@@ -341,11 +522,65 @@ export function createComputerUse(
     Boolean(item.bundle) && appKey(item.bundle) === appKey(target.bundle ?? '');
   const isGranted = (root: string, app: Identity) =>
     [...(grants.get(root)?.values() ?? [])].some((ids) => ids.includes(identity(app)));
+  let preview: { turn: OwnedTurn; pid: number; window: string } | undefined;
   const grants = new Map<string, Map<string, string[]>>();
   const controls = new Map<string, Map<string, Control>>();
+  const frames = new Map<string, Map<string, FrameRecord>>();
+  const lastFrameHash = new Map<string, string>();
+  const browserTabs = new Map<string, Map<string, BrowserTab>>();
   const selecting = new Map<string, Set<string>>();
   let access = new AbortController();
   let listing: { at: number; apps: Promise<App[]> } | undefined;
+
+  function saveFrame(root: string, record: FrameRecord) {
+    const bucket = forRoot(frames, root, () => new Map<string, FrameRecord>());
+    bucket.set(record.frameId, record);
+    for (const key of bucket.keys()) {
+      if (bucket.size <= frameLimit) break;
+      bucket.delete(key);
+    }
+    if (record.hash) lastFrameHash.set(root, record.hash);
+  }
+
+  function freshFrame(root: string, id: string) {
+    const found = frames.get(root)?.get(id);
+    if (!found)
+      throw new IntegrationError(
+        'No screenshot with that frame ID exists in this request. Take a screenshot first.',
+        404,
+      );
+    if (Date.now() - found.capturedAtMs > frameTtlMs)
+      throw new IntegrationError('That screenshot is stale. Take a fresh screenshot first.', 409);
+    return found;
+  }
+
+  function mapPoint(record: FrameRecord, nx: number, ny: number) {
+    const bounds =
+      record.kind === 'window' && record.windowBounds ? record.windowBounds : record.displayBounds;
+    return {
+      x: bounds.x + Math.min(bounds.width - 1, Math.round((nx * bounds.width) / 1000)),
+      y: bounds.y + Math.min(bounds.height - 1, Math.round((ny * bounds.height) / 1000)),
+    };
+  }
+
+  function checkVisualTarget(hit: PointHit | null, keptOut: string[]) {
+    if (!hit)
+      throw new IntegrationError('No accessible app window is visible at those coordinates.', 409);
+    if (hit.secure) throw new IntegrationError('Nod never targets password fields.', 403);
+    const rule = ruleFor({ bundle: hit.bundle, name: hit.app, pid: hit.pid }, keptOut);
+    if (rule.kind === 'blocked')
+      throw new IntegrationError(`${hit.app} is ${rule.why}, so Nod never uses it.`, 403);
+    if (rule.kind === 'view' && !(mac && nativeBrowsers.has(hit.bundle)))
+      throw new IntegrationError(`${hit.app} is ${rule.why}. Nod can only look at it.`, 403);
+    return hit;
+  }
+
+  async function inspectPoint(point: { x: number; y: number }, signal?: AbortSignal) {
+    const response = (await ask({ op: 'hit_test', x: point.x, y: point.y }, signal)) as {
+      hit?: PointHit | null;
+    };
+    return response.hit ?? null;
+  }
 
   function unavailable() {
     return new IntegrationError('Computer use works only in the Nod desktop app.', 503);
@@ -364,7 +599,8 @@ export function createComputerUse(
       database,
       ownerId,
       turn,
-      "Computer use only works in work the owner started: a message, or a schedule the owner set up. Nod didn't touch any app.",
+      'Computer use only works in work the owner started directly in Nodsky. No app was touched.',
+      true,
     );
   }
 
@@ -372,9 +608,19 @@ export function createComputerUse(
     signal?.throwIfAborted();
     if (!desktop) throw unavailable();
     if (
-      !['apps', 'windows', 'locate', 'snapshot', 'inspect', 'screenshot'].includes(
-        String(request.op),
-      )
+      ![
+        'apps',
+        'displays',
+        'windows',
+        'locate',
+        'snapshot',
+        'inspect',
+        'find',
+        'screenshot',
+        'hit_test',
+        'focused_meta',
+        'control_hints',
+      ].includes(String(request.op))
     )
       listing = undefined;
     try {
@@ -412,7 +658,7 @@ export function createComputerUse(
     const rule = ruleFor(app, keptOut);
     if (rule.kind === 'blocked')
       throw new IntegrationError(`${app.name} is ${rule.why}, so Nod never uses it.`, 403);
-    if (acting && rule.kind === 'view')
+    if (acting && rule.kind === 'view' && !(mac && nativeBrowsers.has(app.bundle)))
       throw new IntegrationError(`${app.name} is ${rule.why}. Nod can only look at it.`, 403);
   }
 
@@ -571,7 +817,7 @@ export function createComputerUse(
     const found = controls.get(root)?.get(refId);
     if (!found)
       throw new IntegrationError(
-        'Nod has no snapshot with that ref in this request. Take a snapshot and use a ref from it.',
+        'Nod has no snapshot with that ref in this request (nothing ran). Call open for the app if needed, take a fresh snapshot, and use a ref from it.',
         404,
       );
     return found;
@@ -584,6 +830,27 @@ export function createComputerUse(
     allowed(app, keptOut, true);
     granted(root, app);
     return found;
+  }
+
+  async function dropTarget(
+    root: string,
+    keptOut: string[],
+    source: Control,
+    to: string,
+    signal?: AbortSignal,
+  ) {
+    const dest = targetOf(root, to, keptOut);
+    if (
+      !source.windowId ||
+      source.menu ||
+      dest.menu ||
+      dest.windowId !== source.windowId ||
+      source.pid !== dest.pid ||
+      source.bundle !== dest.bundle
+    )
+      throw new IntegrationError('Drag both controls within one app window.', 403);
+    await live(dest, to, signal);
+    return { role: dest.role, name: dest.name, window: dest.window };
   }
 
   async function appFor(
@@ -638,6 +905,63 @@ export function createComputerUse(
     return { root, keptOut };
   }
 
+  async function destination(app: Identity, value: unknown) {
+    if (
+      !mac ||
+      !app.bundle ||
+      !nativeBrowsers.has(app.bundle) ||
+      typeof value !== 'string' ||
+      !options.publicUrl
+    )
+      throw new IntegrationError('Choose a supported Mac browser for native navigation.', 403);
+    const { url } = await options.publicUrl(value);
+    if (url.protocol !== 'https:' || url.port || url.username || url.password)
+      throw new IntegrationError(
+        'Native navigation requires a public HTTPS address without embedded credentials.',
+        403,
+      );
+    return url.href;
+  }
+
+  function navigation(action: Action, args: Record<string, unknown>) {
+    return (
+      mac &&
+      action === 'COMPUTER_KEY' &&
+      typeof args.window === 'string' &&
+      typeof args.keys === 'string' &&
+      [
+        'left',
+        'right',
+        'up',
+        'down',
+        'pageup',
+        'pagedown',
+        'home',
+        'end',
+        'tab',
+        'shift+tab',
+      ].includes(args.keys)
+    );
+  }
+
+  async function checkedApp(
+    root: string,
+    keptOut: string[],
+    action: Action,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) {
+    const app = await appFor(root, Number(args.pid), keptOut, false, signal);
+    if (!observing.has(action)) {
+      if (nativeBrowsers.has(app.bundle) && navigation(action, args)) {
+        const visible = (await windowsOf(app, signal)).windows?.filter((item) => !item.hidden);
+        if (!visible?.some((item) => item.id === args.window))
+          throw new IntegrationError('The selected browser window is no longer visible.', 409);
+      } else allowed(app, keptOut, true);
+    }
+    return app;
+  }
+
   async function prepare(
     turn: OwnedTurn,
     action: Action,
@@ -647,13 +971,95 @@ export function createComputerUse(
     signal = signal ? AbortSignal.any([signal, access.signal]) : access.signal;
     const { root, keptOut } = await ready(turn);
     const input = validate(action, args);
-    if (action === 'COMPUTER_APPS') return input;
+    if (
+      action === 'COMPUTER_APPS' ||
+      action === 'COMPUTER_DISPLAYS' ||
+      action === 'COMPUTER_ANNOTATE'
+    )
+      return input;
+    if (action === 'COMPUTER_SCREENSHOT' && input.screen !== undefined) return input;
+    if (action === 'COMPUTER_COPY_REGION') {
+      const record = freshFrame(root, String(input.frame));
+      return {
+        ...input,
+        pointBinding: {
+          frameId: record.frameId,
+          displayIndex: record.displayIndex,
+        },
+      };
+    }
+    if (pointerActions.has(action)) {
+      const record = freshFrame(root, String(input.frame));
+      const point = mapPoint(record, Number(input.x), Number(input.y));
+      const hit = checkVisualTarget(await inspectPoint(point, signal), keptOut);
+      if (record.kind === 'window' && record.windowId && hit.windowId !== record.windowId)
+        throw new IntegrationError(
+          'That window is covered or moved since the screenshot. Take a fresh screenshot.',
+          409,
+        );
+      let dropHit: PointHit | undefined;
+      let toPoint: { x: number; y: number } | undefined;
+      if (action === 'COMPUTER_DRAG_AT') {
+        toPoint = mapPoint(record, Number(input.toX), Number(input.toY));
+        dropHit = checkVisualTarget(await inspectPoint(toPoint, signal), keptOut);
+      }
+      const tab = browserTabs.get(root)?.get(hit.bundle);
+      const browserRedirect =
+        tab && hit.documentUrl && !hit.documentUrl.startsWith(tab.origin)
+          ? {
+              expectedOrigin: tab.origin,
+              currentUrl: redactSecretText(hit.documentUrl.slice(0, 200)),
+            }
+          : undefined;
+      return {
+        ...input,
+        app: { bundle: hit.bundle, name: hit.app, pid: hit.pid },
+        control: {
+          role: 'point',
+          name: `${Math.round(Number(input.x))},${Math.round(Number(input.y))}`,
+          window: hit.title,
+        },
+        surface: 'visual',
+        ...(browserRedirect ? { browserRedirect } : {}),
+        pointBinding: {
+          frameId: record.frameId,
+          displayIndex: record.displayIndex,
+          display: { id: record.displayId, bounds: record.displayBounds, scale: record.scale },
+          point,
+          window: { id: hit.windowId, pid: hit.pid, bounds: hit.bounds, title: hit.title },
+          ...(toPoint && dropHit
+            ? {
+                toPoint,
+                dropWindow: {
+                  id: dropHit.windowId,
+                  pid: dropHit.pid,
+                  bounds: dropHit.bounds,
+                  title: dropHit.title,
+                },
+              }
+            : {}),
+        },
+      };
+    }
+    if (action === 'COMPUTER_WINDOW') {
+      const app = await appFor(root, Number(input.pid), keptOut, true, signal);
+      const listed = await windowsOf(app, signal);
+      const chosen = listed.windows?.find((item) => item.id === input.window);
+      if (!chosen)
+        throw new IntegrationError(`${app.name} has no window ${String(input.window)}.`, 404);
+      return {
+        ...input,
+        app: { bundle: app.bundle, name: app.name },
+        windowTitle: chosen.title,
+      };
+    }
     if (action === 'COMPUTER_OPEN') {
       const app =
         (await running(signal)).find((item) => sameApp(item, { bundle: input.bundle })) ??
         ((await ask({ op: 'locate', bundle: input.bundle }, signal)) as Identity);
       allowed(app, keptOut, false);
       return {
+        ...(input.url ? { url: await destination(app, input.url) } : {}),
         app: {
           bundle: app.bundle,
           name: app.name,
@@ -663,6 +1069,15 @@ export function createComputerUse(
     }
     if (targeted.has(action)) {
       const found = targetOf(root, input.ref!, keptOut);
+      if (
+        (input.pid !== undefined || input.window !== undefined) &&
+        (!input.pid ||
+          !input.window ||
+          found.pid !== input.pid ||
+          found.windowId !== input.window ||
+          found.menu)
+      )
+        throw new IntegrationError('This control is outside the requested app window.', 409);
       const node = await live(found, input.ref!, signal);
       const app = await appFor(root, found.pid!, keptOut, true, signal);
       const chosen = found.menu
@@ -674,10 +1089,19 @@ export function createComputerUse(
         ...input,
         app: { bundle: found.bundle, name: found.app },
         control: { role: found.role, name: found.name, window: found.window },
+        ...(action === 'COMPUTER_DRAG'
+          ? { drop: await dropTarget(root, keptOut, found, String(input.to), signal) }
+          : {}),
         ...(['COMPUTER_SET_VALUE', 'COMPUTER_TYPE'].includes(action)
           ? { replacesText: replacesText(action, node, selectedByNod(root, found.bundle)) }
           : {}),
-        ...(action !== 'COMPUTER_FOCUS'
+        ...(action !== 'COMPUTER_FOCUS' &&
+        (found.menu ||
+          action !== 'COMPUTER_PRESS' ||
+          reviewMode(action, {
+            ...input,
+            control: { role: found.role, name: found.name, window: found.window },
+          }) === 'local')
           ? await windowContext(app, chosen, signal, false, !chosen && found.menu, {
               role: found.role,
               name: found.name,
@@ -690,7 +1114,7 @@ export function createComputerUse(
         `${input.keys} is a system shortcut, so Nod never sends it. Use the app's own controls.`,
         403,
       );
-    const app = await appFor(root, input.pid!, keptOut, !observing.has(action), signal);
+    const app = await checkedApp(root, keptOut, action, input, signal);
     const base = { ...input, app: { bundle: app.bundle, name: app.name } };
     if (input.ref) {
       const part = shown(root, input.ref);
@@ -720,8 +1144,83 @@ export function createComputerUse(
       menu: false,
       window: chosen.id,
       windowTitle: chosen.title,
-      ...(action === 'COMPUTER_KEY' ? await windowContext(app, chosen.id, signal, true) : {}),
+      ...(action === 'COMPUTER_KEY' && !fastNavKeys.test(String(input.keys ?? '').trim())
+        ? await windowContext(app, chosen.id, signal, true)
+        : {}),
     };
+  }
+
+  function reviewMode(action: Action, prepared?: ComputerPrepared): 'none' | 'local' {
+    if (
+      observing.has(action) ||
+      action === 'COMPUTER_FOCUS' ||
+      action === 'COMPUTER_OPEN' ||
+      action === 'COMPUTER_WINDOW' ||
+      action === 'COMPUTER_SCROLL' ||
+      action === 'COMPUTER_SCROLL_AT' ||
+      action === 'COMPUTER_HOVER' ||
+      action === 'COMPUTER_HOVER_AT'
+    )
+      return 'none';
+    if (action === 'COMPUTER_COPY_REGION') return 'local';
+    if (action === 'COMPUTER_KEY') {
+      const combo = String(prepared?.keys ?? '')
+        .trim()
+        .toLowerCase()
+        .replace(/\s+/g, '');
+      return dangerousKeys.test(combo) ? 'local' : 'none';
+    }
+    if (action === 'COMPUTER_TYPE' || action === 'COMPUTER_SET_VALUE')
+      return prepared?.replacesText ? 'local' : 'none';
+    const label = [
+      prepared?.control?.name ?? '',
+      String((prepared?.drop as { name?: string } | undefined)?.name ?? ''),
+      String(prepared?.option ?? ''),
+    ].join(' ');
+    if (dangerousControl.test(label)) return 'local';
+    return 'none';
+  }
+
+  async function reviewLocal(
+    action: Action,
+    prepared: ComputerPrepared,
+    signal?: AbortSignal,
+  ): Promise<'allowed' | 'denied' | 'unsupported'> {
+    if (!desktop) return 'unsupported';
+    const point = prepared.pointBinding as
+      { frameId?: string; point?: { x: number; y: number } } | undefined;
+    const savedFrame = point?.frameId
+      ? [...frames.values()].map((bucket) => bucket.get(point.frameId!)).find(Boolean)
+      : undefined;
+    const detailsParts = [
+      prepared.app?.name ? `App: ${prepared.app.name}` : '',
+      prepared.control?.name ? `Target: ${prepared.control.name}` : '',
+      prepared.keys ? `Keys: ${prepared.keys}` : '',
+      prepared.text ? `Text: ${String(prepared.text).slice(0, 120)}` : '',
+      prepared.option ? `Option: ${prepared.option}` : '',
+    ].filter(Boolean);
+    const stepPayload = {
+      action: step(action),
+      ...(prepared.x !== undefined ? { x: prepared.x } : {}),
+      ...(prepared.y !== undefined ? { y: prepared.y } : {}),
+      ...(prepared.w !== undefined ? { w: prepared.w } : {}),
+      ...(prepared.h !== undefined ? { h: prepared.h } : {}),
+    };
+    const response = (await ask(
+      {
+        op: 'review',
+        action: step(action).replaceAll('_', ' '),
+        details: detailsParts.join(' · '),
+        step: stepPayload,
+        ...(savedFrame?.image ? { frame: savedFrame.image } : {}),
+      },
+      signal,
+    ).catch((error) => {
+      if (signal?.aborted) throw error;
+      return { unsupported: true };
+    })) as { unsupported?: boolean; allowed?: boolean };
+    if (response?.unsupported) return 'unsupported';
+    return response?.allowed ? 'allowed' : 'denied';
   }
 
   function needsCheck(action: Action, _prepared?: ComputerPrepared) {
@@ -827,6 +1326,149 @@ export function createComputerUse(
   ): Promise<() => Promise<unknown>> {
     signal?.throwIfAborted();
     const { root, keptOut } = await ready(turn);
+    if (action === 'COMPUTER_DISPLAYS') return () => ask({ op: 'displays' }, signal);
+    if (action === 'COMPUTER_ANNOTATE') return () => ask({ op: 'annotate', ...prepared }, signal);
+    if (action === 'COMPUTER_COPY_REGION') {
+      const binding = prepared.pointBinding as { displayIndex: number };
+      return () =>
+        ask(
+          {
+            op: 'copy_region',
+            screen: binding.displayIndex,
+            x: prepared.x,
+            y: prepared.y,
+            w: prepared.w,
+            h: prepared.h,
+          },
+          signal,
+        );
+    }
+    if (action === 'COMPUTER_SCREENSHOT' && prepared.screen !== undefined) {
+      return async () => {
+        const result = await ask(
+          {
+            op: 'screenshot',
+            screen: prepared.screen,
+            ...(lastFrameHash.get(root) ? { priorHash: lastFrameHash.get(root) } : {}),
+          },
+          signal,
+        );
+        const frontmost = result.frontmost as {
+          bundle?: string;
+          app?: string;
+          pid?: number;
+        } | null;
+        if (frontmost?.bundle) {
+          const rule = computerAppRule(frontmost.bundle, keptOut);
+          if (rule.kind === 'blocked' && /password|wallet|settings or security/i.test(rule.why))
+            throw new IntegrationError(
+              `${frontmost.app ?? frontmost.bundle} is ${rule.why}, so Nod did not capture the screen.`,
+              403,
+            );
+        }
+        if (typeof result.frameId === 'string' && result.displayBounds) {
+          saveFrame(root, {
+            frameId: result.frameId,
+            kind: 'screen',
+            capturedAtMs: Date.now(),
+            capturedAt: String(result.capturedAt ?? new Date().toISOString()),
+            hash: typeof result.hash === 'string' ? result.hash : undefined,
+            image: typeof result.image === 'string' ? result.image : undefined,
+            displayIndex: Number(result.displayIndex ?? prepared.screen),
+            displayId: String(result.displayId ?? prepared.screen),
+            displayBounds: result.displayBounds as Rect,
+            scale: Number(result.scale ?? 1),
+            width: Number(result.width ?? 0),
+            height: Number(result.height ?? 0),
+          });
+        }
+        return result;
+      };
+    }
+    if (pointerActions.has(action)) {
+      const binding = prepared.pointBinding as {
+        frameId: string;
+        displayIndex: number;
+        display: { id: string; bounds: Rect; scale: number };
+        point: { x: number; y: number };
+        window: { id: string; pid: number; bounds: Rect; title: string };
+        toPoint?: { x: number; y: number };
+        dropWindow?: { id: string; pid: number; bounds: Rect; title: string };
+      };
+      const record = freshFrame(root, binding.frameId);
+      const hit = checkVisualTarget(await inspectPoint(binding.point, signal), keptOut);
+      if (hit.windowId !== binding.window.id || hit.pid !== binding.window.pid)
+        throw new IntegrationError('Another window now covers those coordinates.', 409);
+      if (binding.toPoint && binding.dropWindow) {
+        const dropHit = checkVisualTarget(await inspectPoint(binding.toPoint, signal), keptOut);
+        if (dropHit.windowId !== binding.dropWindow.id || dropHit.pid !== binding.dropWindow.pid)
+          throw new IntegrationError('The destination window changed after review.', 409);
+      }
+      return async () => {
+        const base = {
+          x: binding.point.x,
+          y: binding.point.y,
+          nx: prepared.x,
+          ny: prepared.y,
+          displayIndex: binding.displayIndex,
+          expectedDisplay: binding.display,
+          expectedWindow: binding.window,
+          ...(record.image ? { expectedFrame: record.image } : {}),
+          noSecureFocus: true,
+        };
+        if (action === 'COMPUTER_CLICK_AT')
+          return ask(
+            {
+              op: 'click_at',
+              ...base,
+              button: prepared.button ?? 'left',
+              count: prepared.count ?? 1,
+              ...(prepared.modifiers ? { modifiers: prepared.modifiers } : {}),
+            },
+            signal,
+          ).then(...tracked(root, hit.bundle, action));
+        if (action === 'COMPUTER_HOVER_AT') return ask({ op: 'hover_at', ...base }, signal);
+        if (action === 'COMPUTER_DRAG_AT')
+          return ask(
+            {
+              op: 'drag_at',
+              ...base,
+              toX: binding.toPoint!.x,
+              toY: binding.toPoint!.y,
+              expectedDropWindow: binding.dropWindow,
+              ...(prepared.durationMs ? { durationMs: prepared.durationMs } : {}),
+            },
+            signal,
+          ).then(...tracked(root, hit.bundle, action));
+        return ask(
+          {
+            op: 'scroll_at',
+            ...base,
+            direction: prepared.direction,
+            amount: prepared.amount,
+          },
+          signal,
+        ).then(...tracked(root, hit.bundle, action));
+      };
+    }
+    if (action === 'COMPUTER_WINDOW') {
+      const app = await appFor(root, Number(prepared.pid), keptOut, true, signal);
+      return () =>
+        ask(
+          {
+            op: 'window_action',
+            app: app.name,
+            bundle: app.bundle,
+            window: prepared.window,
+            operation: prepared.operation,
+            ...(prepared.x !== undefined ? { x: prepared.x } : {}),
+            ...(prepared.y !== undefined ? { y: prepared.y } : {}),
+            ...(prepared.width !== undefined ? { width: prepared.width } : {}),
+            ...(prepared.height !== undefined ? { height: prepared.height } : {}),
+          },
+          signal,
+        );
+    }
     if (action === 'COMPUTER_APPS') {
       const apps = await Promise.all(
         (await running(signal)).map((app) =>
@@ -845,7 +1487,9 @@ export function createComputerUse(
             ...(rule.kind === 'blocked'
               ? { blocked: rule.why }
               : {
-                  ...(rule.kind === 'view' ? { viewOnly: rule.why } : {}),
+                  ...(rule.kind === 'view' && !(mac && nativeBrowsers.has(app.bundle))
+                    ? { viewOnly: rule.why }
+                    : {}),
                   ...(isGranted(root, app)
                     ? {
                         opened: true,
@@ -868,7 +1512,31 @@ export function createComputerUse(
         const already = before.find((item) => sameApp(item, target));
         if (already) unique(before, already);
         let pid = already?.pid;
-        if (pid === undefined)
+        let openedTab: { windowId?: string; title?: string; documentUrl?: string } | undefined;
+        if (prepared.url) {
+          const url = await destination(target, prepared.url);
+          if (url !== prepared.url)
+            throw new IntegrationError('The requested address changed after review.', 409);
+          const result = (await ask(
+            { op: 'open', bundle: target.bundle, app: target.name, url },
+            signal,
+          )) as { pid?: number; windowId?: string; title?: string; documentUrl?: string };
+          if (result?.pid) pid = result.pid;
+          openedTab = {
+            windowId: result?.windowId,
+            title: result?.title,
+            documentUrl: result?.documentUrl,
+          };
+          const bucket = forRoot(browserTabs, root, () => new Map<string, BrowserTab>());
+          bucket.set(target.bundle, {
+            bundle: target.bundle,
+            pid,
+            windowId: openedTab.windowId,
+            title: openedTab.title,
+            url,
+            origin: new URL(url).origin,
+          });
+        } else if (pid === undefined)
           try {
             pid = (
               (await ask({ op: 'open', bundle: target.bundle, app: target.name }, signal)) as {
@@ -885,15 +1553,34 @@ export function createComputerUse(
           after.find((item) => item.pid === pid) ?? after.find((item) => sameApp(item, target));
         if (app) unique(after, app);
         grant(root, target, app);
+        preview = undefined;
+        if (!app) return { pid, bundle: target.bundle, name: target.name, windows: [] };
+        const opened = await windowsOrReason(app, signal);
+        const selected = shownWindow(opened);
+        if (selected) preview = { turn, pid: app.pid, window: selected.id };
         return {
-          pid: app?.pid ?? pid,
+          pid: app.pid,
           bundle: target.bundle,
           name: target.name,
-          ...(app
-            ? await windowsOrReason(app, signal).then((read) =>
-                read.windowsError ? { windowsError: read.windowsError } : { windows: read.windows },
-              )
-            : { windows: [] }),
+          ...(openedTab
+            ? {
+                navigation: {
+                  requestedUrl: prepared.url,
+                  verified: Boolean(
+                    openedTab.documentUrl &&
+                    openedTab.documentUrl.startsWith(new URL(String(prepared.url)).origin),
+                  ),
+                  ...(openedTab.windowId ? { windowId: openedTab.windowId } : {}),
+                  ...(openedTab.title ? { windowTitle: openedTab.title } : {}),
+                  ...(openedTab.documentUrl
+                    ? { documentUrl: redactSecretText(openedTab.documentUrl.slice(0, 500)) }
+                    : {}),
+                },
+              }
+            : {}),
+          ...(opened.windowsError
+            ? { windowsError: opened.windowsError }
+            : { windows: opened.windows }),
         };
       };
     }
@@ -905,15 +1592,25 @@ export function createComputerUse(
         found.window !== prepared.control?.window
       )
         throw new IntegrationError('That control changed since this step was checked.', 409);
-      unique(await running(signal), { bundle: found.bundle, name: found.app });
-      const current = await live(found, String(prepared.ref), signal);
+      const fast =
+        action === 'COMPUTER_PRESS' && !found.menu && reviewMode(action, prepared) === 'none';
+      if (!fast) unique(await running(signal), { bundle: found.bundle, name: found.app });
+      const current: Node = fast
+        ? { role: found.role, name: found.name }
+        : await live(found, String(prepared.ref), signal);
+      const drop =
+        action === 'COMPUTER_DRAG'
+          ? await dropTarget(root, keptOut, found, String(prepared.to), signal)
+          : undefined;
+      if (drop && JSON.stringify(drop) !== JSON.stringify(prepared.drop))
+        throw new IntegrationError('The drop target changed after review.', 409);
       const unsettable =
         action === 'COMPUTER_TYPE' &&
         current.role === 'textfield' &&
         current.available_actions &&
         !current.available_actions.some((name) => ['SetValue', 'TypeText'].includes(name)) &&
         !current.states?.includes('readonly');
-      if (needsCheck(action)) checkedWindow(prepared);
+      if (needsCheck(action) && reviewMode(action, prepared) === 'local') checkedWindow(prepared);
       const appending =
         action === 'COMPUTER_TYPE' && prepared.replacesText === false && current.value !== '';
       if (appending && replacesText(action, current, selectedByNod(root, found.bundle)))
@@ -926,17 +1623,21 @@ export function createComputerUse(
           {
             op: step(action),
             ref: prepared.ref,
+            ...(drop ? { to: prepared.to, drop } : {}),
+            ...(action === 'COMPUTER_SCROLL'
+              ? { amount: prepared.amount, direction: prepared.direction }
+              : {}),
             app: found.app,
             bundle: found.bundle,
             role: found.role,
-            control: { role: found.role, name: found.name },
+            ...(fast ? {} : { control: { role: found.role, name: found.name } }),
             ...(prepared.windowBinding
               ? {
                   ...(prepared.windowBinding.window
                     ? { window: prepared.windowBinding.window }
                     : {}),
                   ...(prepared.windowBinding.menu ? { menu: true } : {}),
-                  expected: prepared.windowBinding.state,
+                  ...(fast ? {} : { expected: prepared.windowBinding.state }),
                 }
               : found.windowId
                 ? { window: found.windowId }
@@ -954,23 +1655,56 @@ export function createComputerUse(
         };
       };
     }
-    const app = await appFor(root, Number(prepared.pid), keptOut, !observing.has(action), signal);
+    const app = await checkedApp(root, keptOut, action, prepared, signal);
     if (app.bundle !== prepared.app?.bundle)
       throw new IntegrationError('That app closed or changed since this step was checked.', 409);
+    if (typeof prepared.window === 'string' && app.pid && action !== 'COMPUTER_SCREENSHOT')
+      preview = { turn, pid: app.pid, window: prepared.window };
     if (action === 'COMPUTER_SNAPSHOT') return () => snapshot(root, app, prepared, signal);
     if (action === 'COMPUTER_FIND') return () => find(root, app, prepared, signal);
     const scope = { app: app.name, bundle: app.bundle, window: prepared.window };
     if (action === 'COMPUTER_SCREENSHOT')
-      return () => ask({ op: 'screenshot', ...scope, noSecureFocus: true }, signal);
-    checkedWindow(prepared);
+      return async () => {
+        const result = await ask({ op: 'screenshot', ...scope, noSecureFocus: true }, signal);
+        if (typeof result.frameId === 'string' && result.windowBounds) {
+          saveFrame(root, {
+            frameId: result.frameId,
+            kind: 'window',
+            capturedAtMs: Date.now(),
+            capturedAt: String(result.capturedAt ?? new Date().toISOString()),
+            hash: typeof result.hash === 'string' ? result.hash : undefined,
+            image: typeof result.image === 'string' ? result.image : undefined,
+            displayIndex: Number(result.displayIndex ?? 0),
+            displayId: String(result.displayId ?? '0'),
+            displayBounds: (result.displayBounds ?? result.windowBounds) as Rect,
+            scale: Number(result.scale ?? 1),
+            width: Number(result.width ?? 0),
+            height: Number(result.height ?? 0),
+            pid: app.pid,
+            bundle: app.bundle,
+            app: app.name,
+            windowId: String(prepared.window ?? ''),
+            windowTitle: typeof result.windowTitle === 'string' ? result.windowTitle : undefined,
+            windowBounds: result.windowBounds as Rect,
+          });
+        }
+        return result;
+      };
+    const fastKey =
+      action === 'COMPUTER_KEY' && fastNavKeys.test(String(prepared.keys ?? '').trim());
+    if (!fastKey) checkedWindow(prepared);
     return async () => {
       await ask(
         {
           op: 'key',
           keys: prepared.keys,
           ...scope,
-          expected: prepared.windowBinding!.state,
-          expectedFocus: prepared.windowBinding!.focus,
+          ...(fastKey
+            ? { fastKey: true }
+            : {
+                expected: prepared.windowBinding!.state,
+                expectedFocus: prepared.windowBinding!.focus,
+              }),
           noSecureFocus: true,
         },
         signal,
@@ -1040,6 +1774,35 @@ export function createComputerUse(
   }
 
   function registerRoutes(app: FastifyInstance) {
+    app.get('/api/nodsky/:id/window', async (request, reply) => {
+      const { id } = z.object({ id: z.uuid() }).parse(request.params);
+      const target = preview;
+      const active = async () =>
+        target === preview &&
+        target &&
+        Boolean(
+          (
+            await pool.query(
+              `SELECT 1 FROM turns u JOIN bots b ON b.id=u.bot_id AND b.owner_id=u.owner_id
+        WHERE u.owner_id=$1 AND u.id=$2 AND u.status='running' AND b.id=$3 AND b.nodsky AND b.archived_at IS NULL`,
+              [ownerId, target.turn.turnId, id],
+            )
+          ).rowCount,
+        );
+      if (!target || !(await active())) return reply.code(204).send();
+      const signal = AbortSignal.timeout(2500);
+      const args = await prepare(
+        target.turn,
+        'COMPUTER_SCREENSHOT',
+        { pid: target.pid, window: target.window },
+        signal,
+      );
+      const frame = (await execute(target.turn, 'COMPUTER_SCREENSHOT', args, signal)) as {
+        image?: string;
+      };
+      if (!frame.image || !(await active()) || target !== preview) return reply.code(204).send();
+      return reply.type('image/png').send(Buffer.from(frame.image, 'base64'));
+    });
     app.get('/api/computer-use', status);
     app.patch('/api/computer-use', async (request, reply) => {
       if (!desktop) return reply.code(503).send({ error: unavailable().message });
@@ -1054,8 +1817,12 @@ export function createComputerUse(
         access.abort(
           new IntegrationError('Computer use was turned off, so this step did not run.', 403),
         );
+        preview = undefined;
         grants.clear();
         controls.clear();
+        frames.clear();
+        lastFrameHash.clear();
+        browserTabs.clear();
         await desktop.request({ op: 'cancel' }).catch(() => {});
       } else if (access.signal.aborted) access = new AbortController();
       return status();
@@ -1076,6 +1843,15 @@ export function createComputerUse(
       }
       return status();
     });
+    app.post('/api/computer-use/keep-out', async (request, reply) => {
+      if (!desktop) return reply.code(503).send({ error: unavailable().message });
+      const input = z
+        .object({ bundle: bundle.trim().min(1) })
+        .strict()
+        .parse(request.body);
+      await addKeepOut(pool, ownerId, 'computer_keep_out', input.bundle, keepOutLimit, 'apps');
+      return status();
+    });
     app.delete('/api/computer-use/keep-out', async (request, reply) => {
       if (!desktop) return reply.code(503).send({ error: unavailable().message });
       const input = z.object({ bundle }).strict().safeParse(request.body);
@@ -1089,6 +1865,8 @@ export function createComputerUse(
     available: Boolean(desktop),
     prepare,
     needsCheck,
+    reviewMode,
+    reviewLocal,
     checked,
     execute,
     keepOut,

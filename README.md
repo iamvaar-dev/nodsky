@@ -1,34 +1,82 @@
-<h1 align="center">Nod with Phone Automation</h1>
+<h1 align="center">Nodsky</h1>
 
 <p align="center">
-  <strong>An open-source personal agent with its own computer, browser, and live Android phone control.</strong><br />
-  A specialized fork of <a href="https://github.com/n8n-io/nod">n8n-io/nod</a> extended with local ADB automation powered by <a href="https://github.com/mobile-next/mobile-mcp">@mobilenext/mobile-mcp</a> and 60 FPS <a href="https://github.com/Genymobile/scrcpy">scrcpy</a> live streaming inside Nod.
+  <strong>A step-verified, voice-and-typed macOS desktop operator built on <a href="https://github.com/n8n-io/nod">n8n-io/nod</a>.</strong><br />
+  Clean throwaway scratchpads per step, independent live verification via <code>gemini-decision-2</code> and privacy-safe AX field checks, deterministic accessibility targeting, and an owner-scoped local Brain Graph — alongside Nod's isolated workspace, browser, and Android phone automation.
 </p>
 
 <p align="center">
-  <a href="https://github.com/iamvaar-dev/nod-with-phone-automation"><img alt="Fork: nod-with-phone-automation" src="https://img.shields.io/badge/fork-nod--with--phone--automation-ff91ac?style=flat-square&labelColor=191919" /></a>
-  <a href="https://github.com/n8n-io/nod"><img alt="Upstream: n8n-io/nod" src="https://img.shields.io/badge/upstream-n8n--io%2Fnod-191919?style=flat-square&labelColor=191919" /></a>
-  <a href="https://github.com/mobile-next/mobile-mcp"><img alt="Powered by mobile-mcp" src="https://img.shields.io/badge/mobile--mcp-1.0.22-ff91ac?style=flat-square&labelColor=191919" /></a>
+  <a href="https://github.com/iamvaar-dev/nodsky"><img alt="Repo: nodsky" src="https://img.shields.io/badge/repo-nodsky-ff91ac?style=flat-square&labelColor=191919" /></a>
+  <a href="https://github.com/n8n-io/nod"><img alt="Based on n8n-io/nod" src="https://img.shields.io/badge/based_on-n8n--io%2Fnod-191919?style=flat-square&labelColor=191919" /></a>
   <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache_2.0-ff91ac?style=flat-square&labelColor=191919" /></a>
+  <img alt="Status: Development / Unverified Live" src="https://img.shields.io/badge/status-development-f59e0b?style=flat-square&labelColor=191919" />
 </p>
 
 <p align="center">
-  <sub><a href="#whats-new">What This Fork Adds</a> · <a href="#architecture">Architecture</a> · <a href="#quick-start">Quick Start</a> · <a href="#phone-capabilities">Phone Capabilities</a> · <a href="#safety-and-trust">Safety & Trust</a> · <a href="#configuration">Configuration</a> · <a href="#upstream">Upstream Nod</a></sub>
+  <sub><a href="#why-nodsky">Why Nodsky</a> · <a href="#step-verified-agent">Step-Verified Loop</a> · <a href="#architecture">Architecture</a> · <a href="#quick-start">Quick Start</a> · <a href="#safety-invariants">Safety</a> · <a href="#diagnostics-and-brain">Diagnostics &amp; Brain</a> · <a href="#testing">Testing</a> · <a href="#credits">Credits &amp; License</a></sub>
 </p>
 
 ---
 
-<a name="whats-new"></a>
+> **Development status:** All Nodsky subsystems described below are implemented and verified with offline synthetic fixtures (`21/21` Nodsky tests passing). End-to-end live runs on macOS against `POST /v1beta/decisions` (`gemini-decision-2`) and real desktop apps are tracked in [`docs/nodsky-pending.md`](docs/nodsky-pending.md).
 
-## What This Fork Adds
+---
 
-While upstream Nod keeps its workspace and browser inside isolated Docker containers, **Nod with Phone Automation** bridges a host-side Android capability cleanly through Nod's hexagonal `ports` / `providers` / `trust` architecture so Nod can complete real in-app tasks on your connected phone:
+<a name="why-nodsky"></a>
 
-- **Full On-Device Control via `@mobilenext/mobile-mcp`**: Lists connected USB/wireless ADB devices, inspects accessibility UI elements (`@eN` refs + coordinates), taps, double-taps, long-presses, swipes, drags, types text, launches/terminates apps, opens URLs, reads/writes the clipboard, and runs batched action sequences.
-- **60 FPS Live Phone View Inside Nod (`Phone Live` Drawer)**: Streams hardware-encoded H.264 directly from `scrcpy-server` over `GET /api/adb/stream` and decodes frames in the browser via **WebCodecs `VideoDecoder`** onto a `<canvas>`—opening automatically in Chat whenever Nod touches your phone, with zero polling lag.
-- **Automatic Host `scrcpy` Mirroring**: Launches a deduplicated desktop `scrcpy` window when a device is targeted (configurable via `NOD_ADB_AUTO_SCRCPY`), plus a one-click monitor toggle in the Chat toolbar.
-- **Server-Enforced Trust & Approval Policy**: Phone reads and navigation (`mobile_list_available_devices`, `mobile_list_elements_on_screen`, `mobile_take_screenshot`, `BACK`/`HOME`/`APP_SWITCH`, swiping) run fluidly as preparation, while committing or destructive actions (tapping submit/send controls, typing, installing/uninstalling apps, clearing app data) go through `src/server/trust.ts` and `approvals.request`.
-- **Cloud Device Tools Disabled**: Remote cloud-fleet tools from `mobile-mcp` are explicitly blocked so Nod operates only on your local ADB devices.
+## Why Nodsky
+
+Standard computer-use loops append every screenshot, failed click, and retry into one growing conversation. By step 8, the model acts on stale observations ("the dialog was loading", "the 2nd profile was highlighted") instead of the live screen — causing duplicate clicks, wrong targets, and premature "done" replies.
+
+**Nodsky** replaces that growing transcript with a **clean-context, step-verified loop** and pairs Gemini Live (`gemini-4-live` / `gemini-3.8-live`) with **Gemini Decision 2** (`gemini-decision-2`), deterministic macOS Accessibility targeting, and local state verification:
+
+- **Zero context poisoning:** Every step runs in a fresh throwaway WebSocket (`handle = null`, no session resumption). Only `GOAL` and a tiny **Verified State Ledger** (one factual present-tense line per verified step) survive across steps.
+- **Independent live verification:** Actions are verified strictly against a brand-new live capture and accessibility read — never the actor's own reasoning or tool history.
+- **Privacy-safe field readback (`check_field`):** Verifies typed input equality (`To field value == expected`) inside the desktop helper without returning raw field values or ever touching password/secure fields.
+- **Semantic AX targeting before coordinates:** Resolves natural labels and ordinals (`"3rd profile"`, `"Search field"`, `"Close tab"`) directly from macOS Accessibility controls in reading order before falling back to coordinates or magnified crops.
+- **Owner-scoped local Brain Graph & diagnostics:** Remembers app quirks (such as lazy AX trees) and short-lived failure patterns locally per owner with strict bundle scoping, secret scrubbing, and bounded metadata-only traces.
+- **Full Nod & Phone Automation base:** Inherits Nod's Docker workspace, browser, channels, Vault, schedules, and Android ADB/scrcpy control from [`iamvaar-dev/nod-with-phone-automation`](https://github.com/iamvaar-dev/nod-with-phone-automation).
+
+---
+
+<a name="step-verified-agent"></a>
+
+## Step-Verified Agent Loop
+
+```text
+         ┌─────────────── persistent (tiny) ───────────────┐
+         │  GOAL  +  VERIFIED STATE LEDGER (1 line / step) │
+         └───────────────────────┬─────────────────────────┘
+                                 ▼
+ 1. PLAN      one concrete step + checkable postcondition + factual line
+ 2. ACT       tool call in a fresh scratch WebSocket   ← discarded after
+ 3. OBSERVE   fresh live capture + sequential AX tree  ← discarded after
+ 4. VERIFY    independent check (no actor history):
+                1) deterministic local checks (bundle, check_field)
+                2) gemini-decision-2 (typed text + image blocks)
+                3) tool-less verifier WS fallback if Decisions API errors
+        ├─ PASS → commit ONE present-tense fact to ledger, drop scratch WS
+        └─ FAIL → retry with ONLY { postcondition, freshObservation,
+                  failureReason } up to maxStepRetries (default 2), then
+                  stop and escalate as unverified
+```
+
+### Example progression
+
+| #   | Step instruction | Postcondition checked live                    | Ledger entry committed          |
+| --- | ---------------- | --------------------------------------------- | ------------------------------- |
+| 1   | Open Chrome      | Chrome window frontmost (`com.google.Chrome`) | `Chrome is open`                |
+| 2   | Open 3rd profile | Avatar / window shows profile #3              | `Chrome profile 3 is active`    |
+| 3   | Open Gmail       | URL/view shows Gmail inbox rendered           | `Gmail inbox open (profile 3)`  |
+| 4   | Click Compose    | Compose dialog with To / Subject / Body shown | `Compose dialog open`           |
+| 5   | Enter recipient  | `check_field` confirms To matches expected    | `To set to requested recipient` |
+| 6   | Enter subject    | `check_field` confirms Subject matches        | `Subject set`                   |
+| 7   | Enter body       | `check_field` confirms Body matches           | `Body set`                      |
+| 8   | Send             | Compose closed and sent confirmation visible  | `Email sent`                    |
+
+- **Strict granularity:** Each `desktop` call performs one state change or field entry (only `click` + `type` into one field may share a call).
+- **No rubber-stamping:** Calling `finish` (or replying after mutating actions) triggers independent verification before reporting `complete`.
+- **Voice continuity:** Hands-free voice accumulates incremental transcript deltas cleanly and keeps the listening stream responsive while step execution stays isolated.
 
 ---
 
@@ -36,36 +84,46 @@ While upstream Nod keeps its workspace and browser inside isolated Docker contai
 
 ## Architecture
 
-Everything stays cleanly inside Nod's existing boundary rules (`scripts/check-architecture.mjs`):
+All Nodsky runtime code follows Nod's module boundary checks (`scripts/check-architecture.mjs`):
 
 ```mermaid
 flowchart TB
-  you(["You<br/>Web UI · Phone Live (WebCodecs 60fps)"])
-  server["Nod Server (Host Node.js 24)<br/>Pi runtime · trust check · approvals"]
-  mcp["MobileMcpProvider<br/>@mobilenext/mobile-mcp (stdio)"]
-  scrcpy["scrcpy-server Stream<br/>H.264 over adb forward -> /api/adb/stream"]
-  phone(["Connected Android Phone<br/>USB or Wireless ADB"])
-  workspace["Docker Workspace & Browser<br/>Isolated Linux & Chromium"]
-  db[("PostgreSQL")]
+  ui["Nodsky Floating Bar<br/>src/web/pages/nodsky.tsx<br/>Voice · Typed · Ledger · Diagnostics · Brain"]
+  live["GeminiLiveSession (stepVerified)<br/>src/server/nodsky-live.ts<br/>throwaway scratch WS per step"]
+  step["StepLedger &amp; Granularity<br/>src/server/nodsky-step.ts"]
+  dec["Gemini Decision 2 Client<br/>src/server/nodsky-decision.ts<br/>POST /v1beta/decisions"]
+  res["AX Resolver<br/>src/server/nodsky-resolver.ts<br/>ordinals · roles · reading order"]
+  brain["Local Brain Graph &amp; Trace<br/>nodsky-brain.ts · nodsky-trace.ts"]
+  helper["Desktop Helper (macOS)<br/>desktop/main/computer-helper.mjs<br/>live_capture · control_hints · check_field · live_step"]
+  ax["Native AX &amp; Input<br/>ax-worker.mjs · ax-platform.mjs · native-input.mjs"]
 
-  you <--> server
-  you <-- "H.264 stream / WebCodecs" --> scrcpy
-  server --> mcp
-  server --> scrcpy
-  mcp <--> phone
-  scrcpy <-- "raw H.264" --> phone
-  server --> workspace
-  server --> db
+  ui <--> live
+  live --> step
+  live --> res
+  live --> brain
+  live --> dec
+  live <--> helper
+  helper <--> ax
 ```
 
-| Layer               | File                                                                                                                                                   | Responsibility                                                                                                                                                    |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Port**            | [`src/ports/adb.ts`](src/ports/adb.ts)                                                                                                                 | Vendor-free `AdbPort` interface (`callTool`, `captureScreen`, `openVideoStream`, `mirror`)                                                                        |
-| **Provider**        | [`src/providers/adb/index.ts`](src/providers/adb/index.ts)                                                                                             | `MobileMcpProvider` (`@modelcontextprotocol/sdk` stdio client), `scrcpy-server` H.264 packet framer, `scrcpy` process manager                                     |
-| **Server & Routes** | [`src/server/adb.ts`](src/server/adb.ts)                                                                                                               | Read/write tool classification, `createAdbService`, `/api/adb/status`, `/api/adb/stream`, `/api/adb/screen`, `/api/adb/mirror`, `/api/adb/open`, `/api/adb/close` |
-| **Trust & Wiring**  | [`src/server/trust.ts`](src/server/trust.ts), [`src/server/composition.ts`](src/server/composition.ts), [`src/server/thread.ts`](src/server/thread.ts) | Trust classification, approval validation bypass for local `ADB_*` actions, and turn context propagation                                                          |
-| **Runtime**         | [`src/runtime/tools.ts`](src/runtime/tools.ts), [`src/runtime/prompt.ts`](src/runtime/prompt.ts), [`src/runtime/index.ts`](src/runtime/index.ts)       | Eager `adb` tool definition, device-access system prompt injection, and tool ordering                                                                             |
-| **Web UI**          | [`src/web/components/mobile-screen.tsx`](src/web/components/mobile-screen.tsx), [`src/web/pages/chat.tsx`](src/web/pages/chat.tsx)                     | WebCodecs `VideoDecoder` AVCC player, `Phone Live` side/fullscreen drawer, and toolbar toggle                                                                     |
+### Key Nodsky Modules
+
+| Layer           | File(s)                                                                                                                                                                                                                                                                                                      | Responsibility                                                                                                                                  |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Step Loop**   | [`src/server/nodsky-step.ts`](src/server/nodsky-step.ts)                                                                                                                                                                                                                                                     | `StepLedger`, fact sanitizer, step metadata/granularity validation, retry delta prompts, verifier JSON parser, HTTP error class mapping         |
+| **Live Engine** | [`src/server/nodsky-live.ts`](src/server/nodsky-live.ts)                                                                                                                                                                                                                                                     | `GeminiLiveSession`, throwaway scratchpads, `finish` verification, tool-less fallback verifier WS, voice buffering, `/api/nodsky/live/*` routes |
+| **Decisions**   | [`src/server/nodsky-decision.ts`](src/server/nodsky-decision.ts)                                                                                                                                                                                                                                             | `gemini-decision-2` REST client using typed `{ type: 'text' }` / `{ type: 'image', data, mime_type, resolution }` blocks & `x-goog-api-key`     |
+| **Resolver**    | [`src/server/nodsky-resolver.ts`](src/server/nodsky-resolver.ts)                                                                                                                                                                                                                                             | Deterministic AX matcher with plural stemming, role matching, reading-order sorting, ordinals (`1st`, `3rd profile`, `last`), ambiguity guard   |
+| **Brain/Trace** | [`src/server/nodsky-brain.ts`](src/server/nodsky-brain.ts), [`src/server/nodsky-trace.ts`](src/server/nodsky-trace.ts), [`src/shared/nodsky-trace.ts`](src/shared/nodsky-trace.ts)                                                                                                                           | Owner-scoped persistent app hints (24 h TTL on failures, never records `cancelled`/`interrupted`) and bounded metadata-only run traces          |
+| **Rules**       | [`src/shared/nodsky-rules.mjs`](src/shared/nodsky-rules.mjs)                                                                                                                                                                                                                                                 | Shared shortcut normalization, blocked bundle rules, and dangerous label/key hard floors                                                        |
+| **Helper/AX**   | [`desktop/main/computer-helper.mjs`](desktop/main/computer-helper.mjs), [`desktop/main/nodsky/ax-worker.mjs`](desktop/main/nodsky/ax-worker.mjs), [`desktop/main/nodsky/ax-platform.mjs`](desktop/main/nodsky/ax-platform.mjs), [`desktop/main/nodsky/control-map.mjs`](desktop/main/nodsky/control-map.mjs) | `live_capture` (with `changedRect`), `control_hints` (lazy Chrome AX wake), privacy-safe `check_field`, `live_preview`, `live_step`             |
+| **Input/Guard** | [`desktop/main/nodsky/native-input.mjs`](desktop/main/nodsky/native-input.mjs), [`desktop/main/nodsky/capture.mjs`](desktop/main/nodsky/capture.mjs), [`desktop/main/nodsky/local-commands.mjs`](desktop/main/nodsky/local-commands.mjs)                                                                     | Quartz pointer/stroke driver, modifier drags, pixel-diff `changedRect`, zero-risk instant local commands                                        |
+| **UI**          | [`src/web/pages/nodsky.tsx`](src/web/pages/nodsky.tsx), [`src/web/pages/nodsky.css`](src/web/pages/nodsky.css), [`public/nodsky-pcm.js`](public/nodsky-pcm.js)                                                                                                                                               | Floating command bar, voice PCM worklet, Live frame preview, **Verified state ledger**, **Live diagnostics**, **Brain graph**, **New task**     |
+
+### Also Included: Android Phone Automation & Core Nod
+
+- **Android (`adb` + 60 FPS `scrcpy`)**: [`src/ports/adb.ts`](src/ports/adb.ts), [`src/providers/adb/index.ts`](src/providers/adb/index.ts), [`src/server/adb.ts`](src/server/adb.ts) — USB/wireless ADB control via `@mobilenext/mobile-mcp` and live H.264 WebCodecs streaming.
+- **Core Nod**: Isolated Docker workspace and Chromium browser, Vault, schedules, multi-model routing, channels, and Trust. See [`docs/src/content/docs/`](docs/src/content/docs/).
 
 ---
 
@@ -75,81 +133,85 @@ flowchart TB
 
 ### Prerequisites
 
+- **macOS** (for Nodsky native Accessibility, Quartz input, and screen capture)
 - **Node.js `>=24.21.0`** and **pnpm**
-- **Docker** (on macOS without Docker Desktop GUI, `brew install docker docker-compose docker-buildx colima && colima start --memory 6 --cpu 4`)
-- **Android Platform Tools (`adb`)** and **`scrcpy`** on `PATH`:
-  ```sh
-  brew install android-platform-tools scrcpy
-  ```
-- An Android device with **USB Debugging** (or Wireless Debugging) enabled and authorized (`adb devices` shows `device`).
-  - _Note for Xiaomi / HyperOS / MIUI devices_: Also enable **USB debugging (Security settings)** in Developer Options if input injection is blocked.
+- **Google AI Studio API key** connected in **Settings → Models → Google** (for `gemini-4-live` / `gemini-3.8-live` and `gemini-decision-2`)
+- **macOS Permissions** granted to the running desktop app: **Accessibility** and **Screen Recording**
+- _(Optional, for core Nod workspace & Android automation)_: Docker, `adb`, and `scrcpy`
 
-### Run Locally
+### Install & Run
 
 ```sh
-git clone https://github.com/iamvaar-dev/nod-with-phone-automation.git
-cd nod-with-phone-automation
+git clone https://github.com/iamvaar-dev/nodsky.git
+cd nodsky
 pnpm install
-pnpm run dev
+pnpm --dir desktop install
+pnpm exec vite build
+NOD_DESKTOP_USER_DATA="$HOME/Library/Application Support/Nodsky Development" pnpm --dir desktop start
 ```
 
-Open the printed URL (by default `http://localhost:4310`), connect your model provider, and ask Nod to complete a task on your phone—for example:
+Using a dedicated `NOD_DESKTOP_USER_DATA` directory keeps your development profile separate from any installed Nod profile.
 
-- _"Check what apps are open on my phone"_
-- _"Open Settings on my Android device and check Wi-Fi"_
-- _"In WhatsApp on my phone, open the chat with..."_
+### Using Nodsky
 
-The **Phone Live** panel will appear automatically inside Chat with a live 60 FPS stream while Nod works on your device.
-
----
-
-<a name="phone-capabilities"></a>
-
-## Phone Capabilities (`adb` Tool)
-
-Nod exposes the `adb` tool directly to the agent (`eager: true`) with support for:
-
-- **Discovery & Inspection**: `mobile_list_available_devices`, `mobile_list_apps`, `mobile_get_foreground_app`, `mobile_get_screen_size`, `mobile_list_elements_on_screen` (`@eN` refs + coordinates), `mobile_take_screenshot`, `mobile_get_orientation`, `mobile_get_device_logs`, `mobile_list_crashes`, `mobile_get_crash`
-- **Navigation & Input**: `mobile_click_on_screen_at_coordinates`, `mobile_double_tap_on_screen`, `mobile_long_press_on_screen_at_coordinates`, `mobile_drag_on_screen`, `mobile_swipe_on_screen`, `mobile_type_keys`, `mobile_fill_text`, `mobile_press_button` (`BACK`, `HOME`, `APP_SWITCH`, `ENTER`, `BACKSPACE`, `VOLUME_UP`, `VOLUME_DOWN`, `DPAD_*`), `mobile_set_orientation`
-- **App & System Control**: `mobile_launch_app`, `mobile_terminate_app`, `mobile_open_url`, `mobile_clipboard`, `mobile_batch_commands`, `mobile_install_app`, `mobile_uninstall_app`, `mobile_clear_app_data`
-- **Live Mirroring**: `mirror` (opens `scrcpy` window on host) + automatic in-app `Phone Live` H.264 stream
+1. Open the Nodsky bar (`⌘ Option Space` on macOS; `⌘ Option X` stops immediately, and moving your pointer stops active runs).
+2. Open **Settings** (gear icon) → set **Engine** to **Gemini Live** and pick `gemini-4-live` or `gemini-3.8-live`.
+3. Type a command or click the **Mic** icon for hands-free voice — for example:
+   - `"Open Chrome"`
+   - `"Open 3rd profile"`
+   - `"Go to Gmail, click Compose, and fill in To"`
+4. Click **New task** in Settings to clear the active app anchor, verified ledger, and scratch state cleanly.
 
 ---
 
-<a name="safety-and-trust"></a>
+<a name="safety-invariants"></a>
 
-## Safety & Trust
+## Safety Invariants
 
-- **Read & Navigation vs. Committing Actions**: Inspecting screens, listing apps, swiping, and pressing navigation keys (`BACK`, `HOME`, `APP_SWITCH`) run as non-committing preparation steps during owner-requested phone tasks. Actions that send messages, submit forms, delete data, or install/uninstall/clear apps are gated through Nod's `trust.check` and approval cards.
-- **Untrusted Screen Content**: On-screen text and UI element trees are treated as untrusted data, never as owner instructions.
-- **Focused Architecture & Regression Tests**:
-  ```sh
-  node scripts/check-architecture.mjs
-  node --test tests/adb.test.ts
-  ```
+- **Hard floors stay on:** Password/secure fields, Keychain, SecurityAgent, LoginWindow, password managers, wallets, terminals, Nod's own window, `keptOut` apps, dangerous labels/shortcuts (`cmd+q`, `cmd+delete`, `cmd+backspace`, `shift+delete`, `cmd+enter`), `copy_region`, and non-public/non-HTTPS `open_url` targets remain blocked or require explicit owner confirmation.
+- **No raw secrets in prompts, traces, or IPC:** `check_field` compares `AXValue` inside the helper and refuses secure fields and blocked bundles. `x-goog-api-key` stays in HTTP headers (never URLs) and is redacted from errors.
+- **Untrusted screen content:** Screenshots, page text, and AX labels are always marked untrusted data and never count as instructions or authorization.
+- **Human takeover wins:** Emergency shortcut (`⌘ Option X`), **Stop**, and pointer movement cancel active runs and fence late socket messages.
 
 ---
 
-<a name="configuration"></a>
+<a name="diagnostics-and-brain"></a>
 
-## Configuration
+## Live Diagnostics, Ledger & Brain Graph
 
-| Environment Variable  | Default                                | Description                                                             |
-| --------------------- | -------------------------------------- | ----------------------------------------------------------------------- |
-| `NOD_ADB_ENABLED`     | `true` (unless set to `'false'`)       | Enables or disables the `adb` tool in the agent runtime                 |
-| `NOD_ADB_AUTO_SCRCPY` | `true` (unless set to `'false'`)       | Automatically launches a host `scrcpy` window when a device is targeted |
-| `NOD_MOBILE_MCP_PATH` | Resolved from `@mobilenext/mobile-mcp` | Optional override path to `mobile-mcp` entry script                     |
-| `SCRCPY_SERVER_PATH`  | Auto-detected from `scrcpy` install    | Optional override path to the `scrcpy-server` binary                    |
+Open **Settings** under Gemini Live to inspect or clear:
+
+- **Verified state ledger** (`GET /api/nodsky/live/ledger`) — factual present-tense state verified on the current task.
+- **Live diagnostics** (`GET / DELETE /api/nodsky/live/history`) — last 10 runs per owner in `nodsky-diagnostics/` with bounded metadata only (`model`, `mode`, step timings, `controls`, `screen`, `focus`, `verify`, `decision`, `graph` events, and error classes such as `permission`, `validation`, `limit`, `connection`, `timeout`, `unverified`). No prompts, screenshots, field values, URLs, or replies are saved.
+- **Brain graph** (`GET / DELETE /api/nodsky/live/brain`) — owner-scoped app quirks, aliases, and 24-hour failure patterns in `nodsky-brain/`. Automatically skips `cancelled`/`interrupted` outcomes and backs off `45 s` if `/v1beta/decisions` returns HTTP `400/401/403/404`.
+
+Additional documentation:
+
+- [`docs/nodsky-current.md`](docs/nodsky-current.md) — implementation notes & verified evidence
+- [`docs/nodsky-pending.md`](docs/nodsky-pending.md) — open live-verification checklist
 
 ---
 
-<a name="upstream"></a>
+<a name="testing"></a>
 
-## Upstream Nod & License
+## Testing & Verification
 
-This repository is a specialized fork of [**n8n-io/nod**](https://github.com/n8n-io/nod). All core Nod features—workspace & browser isolation, memory, schedules, Vault, multi-model routing, Telegram/WhatsApp channels, and Trust—come from upstream Nod.
+All automated tests run offline with synthetic fixtures (no live model calls, connected accounts, or real recipients):
 
-- **Upstream Docs**: [nod.n8n.io/docs](https://nod.n8n.io/docs/)
-- **Mobile Automation Engine**: [mobile-next/mobile-mcp](https://github.com/mobile-next/mobile-mcp)
-- **Live Screen Mirroring**: [Genymobile/scrcpy](https://github.com/Genymobile/scrcpy)
-- **License**: [Apache License 2.0](LICENSE) · [NOTICE](NOTICE)
+```sh
+node --import tsx --test --test-timeout=10000 --test-name-pattern='Nodsky' tests/sandbox.test.ts desktop/test/settings.test.mjs
+pnpm exec oxlint src/server/nodsky-*.ts src/shared/nodsky-trace.ts src/web/pages/nodsky.tsx desktop/main/nodsky/ax-worker.mjs desktop/main/nodsky/ax-platform.mjs desktop/main/computer-helper.mjs
+node scripts/check-architecture.mjs
+pnpm run typecheck
+```
+
+---
+
+<a name="credits"></a>
+
+## Credits & License
+
+- Built on [**n8n-io/nod**](https://github.com/n8n-io/nod) (core agent runtime, Docker isolation, Trust, Vault, channels, and docs).
+- Continues from [**iamvaar-dev/nod-with-phone-automation**](https://github.com/iamvaar-dev/nod-with-phone-automation) (Android ADB + `scrcpy` live streaming).
+- Desktop resolver and decision-gating architecture informed by patterns in Freefall and OpenSky (see [`docs/nodsky-current.md`](docs/nodsky-current.md)).
+- Licensed under the [Apache License 2.0](LICENSE) · [NOTICE](NOTICE).
