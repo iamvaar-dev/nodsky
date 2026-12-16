@@ -48,7 +48,7 @@
     "@fastify/middie": "^9.3.8",
     "@fastify/multipart": "^10.1.9",
     "@fastify/rate-limit": "11.3.0",
-    "@fastify/static": "^10.1.12",
+    "@fastify/static": "^11.0.0",
     "@huggingface/transformers": "4.3.2",
     "@mobilenext/mobile-mcp": "^1.0.22",
     "@modelcontextprotocol/sdk": "^1.32.1",
