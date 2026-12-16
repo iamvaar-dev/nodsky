@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <sub><a href="#quick-start">Quick start</a> · <a href="#nodsky-vs-openai-skydive">vs. Skydive</a> · <a href="#how-it-works">How it works</a> · <a href="#what-makes-it-different">What's different</a> · <a href="#local-commands">Local commands</a> · <a href="#safety">Safety</a> · <a href="#testing">Testing</a></sub>
+  <sub><a href="#demo">Demo</a> · <a href="#quick-start">Quick start</a> · <a href="#nodsky-vs-openai-skydive">vs. Skydive</a> · <a href="#how-it-works">How it works</a> · <a href="#what-makes-it-different">What's different</a> · <a href="#local-commands">Local commands</a> · <a href="#safety">Safety</a> · <a href="#testing">Testing</a></sub>
 </p>
 
 ---
@@ -22,6 +22,20 @@
 Use **Gemini Live** (`gemini-4-live` / `gemini-3.8-live`) paired with **Gemini Decision 2** (`gemini-decision-2`) for fast single-pass visual checks, or switch to **ChatGPT via Codex** — plus your own isolated Nod workspace, browser, and Android phone automation via ADB and 60 FPS `scrcpy`.
 
 > **Status:** Source build in active development. All `24/24` Nodsky offline synthetic tests pass (`typecheck` and `lint` clean across the repo). Live macOS end-to-end validation and `/v1beta/decisions` latency measurements are tracked in [`docs/nodsky-pending.md`](docs/nodsky-pending.md).
+
+---
+
+<a name="demo"></a>
+
+## Demo
+
+<p align="center">
+  <a href="https://lnkd.in/p/dU5sWNt5"><img alt="Watch Nodsky play 2048 on LinkedIn" src="https://img.shields.io/badge/Watch_Demo-Nodsky_plays_2048-0A66C2?style=for-the-badge&logo=linkedin&logoColor=white" /></a>
+</p>
+
+<p align="center">
+  Nodsky playing 2048 live on macOS — <a href="https://lnkd.in/p/dU5sWNt5"><strong>watch on LinkedIn →</strong></a>
+</p>
 
 ---
 
